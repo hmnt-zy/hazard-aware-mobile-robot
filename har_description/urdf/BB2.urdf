@@ -57,7 +57,7 @@
         rpy="0 0 0" />
       <geometry>
         <mesh
-          filename="package://beetlebot_description/meshes/base_link.STL" />
+          filename="package://har_description/meshes/base_link.STL" />
       </geometry>
       <material
         name="">
@@ -116,7 +116,7 @@
         rpy="0 0 0" />
       <geometry>
         <mesh
-          filename="package://beetlebot_description/meshes/left.STL" />
+          filename="package://har_description/meshes/left.STL" />
       </geometry>
       <material
         name="">
@@ -130,7 +130,7 @@
         rpy="0 0 0" />
       <geometry>
         <mesh
-          filename="package://beetlebot_description/meshes/left.STL" />
+          filename="package://har_description/meshes/left.STL" />
       </geometry>
     </collision>
   </link>
@@ -169,7 +169,7 @@
         rpy="0 0 0" />
       <geometry>
         <mesh
-          filename="package://beetlebot_description/meshes/right.STL" />
+          filename="package://har_description/meshes/right.STL" />
       </geometry>
       <material
         name="">
@@ -183,7 +183,7 @@
         rpy="0 0 0" />
       <geometry>
         <mesh
-          filename="package://beetlebot_description/meshes/right.STL" />
+          filename="package://har_description/meshes/right.STL" />
       </geometry>
     </collision>
   </link>
@@ -222,7 +222,7 @@
         rpy="0 0 0" />
       <geometry>
         <mesh
-          filename="package://beetlebot_description/meshes/lidar.STL" />
+          filename="package://har_description/meshes/lidar.STL" />
       </geometry>
       <material
         name="">
@@ -236,7 +236,7 @@
         rpy="0 0 0" />
       <geometry>
         <mesh
-          filename="package://beetlebot_description/meshes/lidar.STL" />
+          filename="package://har_description/meshes/lidar.STL" />
       </geometry>
     </collision>
   </link>
@@ -275,7 +275,7 @@
         rpy="0 0 0" />
       <geometry>
         <mesh
-          filename="package://beetlebot_description/meshes/camera_tilt.STL" />
+          filename="package://har_description/meshes/camera_tilt.STL" />
       </geometry>
       <material
         name="">
@@ -289,7 +289,7 @@
         rpy="0 0 0" />
       <geometry>
         <mesh
-          filename="package://beetlebot_description/meshes/camera_tilt.STL" />
+          filename="package://har_description/meshes/camera_tilt.STL" />
       </geometry>
     </collision>
   </link>

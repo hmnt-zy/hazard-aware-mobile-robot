@@ -2,7 +2,7 @@ from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
     IncludeLaunchDescription,
-    TimerAction,
+    TimerAction
 )
 from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
@@ -10,7 +10,7 @@ from launch.substitutions import FileContent, LaunchConfiguration, PathJoinSubst
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
-
+from launch.actions import LogInfo
 
 def generate_launch_description():
     # ----------------------------------------------------
@@ -74,15 +74,18 @@ def generate_launch_description():
 
     declare_slam_delay_cmd = DeclareLaunchArgument(
         'slam_delay',
-        default_value='15.0',
+        default_value='25.0',
         description='Seconds to wait before launching SLAM (allows simulator/hardware to initialize)'
     )
 
     declare_nav2_delay_cmd = DeclareLaunchArgument(
         'nav2_delay',
-        default_value='20.0',
+        default_value='30.0',
         description='Seconds to wait before launching Nav2 (allows SLAM map & TF to initialize)'
     )
+    
+    def LoggerFunc(txt,header_txt='CUSTOM_LOGGER'):
+        return LogInfo(msg=f'[{header_txt}] {txt}')
 
     # ----------------------------------------------------
     # 3. Simulation Mode (use_sim_time = true)
@@ -169,11 +172,6 @@ def generate_launch_description():
         }.items()
     )
 
-    slam_delayed_action = TimerAction(
-        period=slam_delay,
-        actions=[slam_launch_cmd]
-    )
-
     # ----------------------------------------------------
     # 6. Nav2 Launch (har_navigation)
     #    Delayed further to ensure SLAM map & TF transforms are available
@@ -192,45 +190,74 @@ def generate_launch_description():
         }.items()
     )
 
-    nav2_delayed_action = TimerAction(
-        period=nav2_delay,
-        actions=[nav2_launch_cmd]
-    )
+    # cmd_bridge = Node(package='har_hardware', 
+    # executable='cmd_vel_bridge.py',
+    # parameters=[{'ticks_per_rev': 4680.0}], 
+    # output='screen')
+
+    # odom_pub = Node(package='har_hardware', 
+    # executable='odom_pub.py',
+    # output='screen')
+
+    # serial_bridge = Node(package='har_hardware', 
+    # executable='serial_bridge.py',
+    # output='screen')
+
+    # hazard_node = Node(package='har_perception', 
+    # executable='hazard_scan_node.py',
+    # output='screen')
+
+    # serial_delayed_action = TimerAction(
+    #     period=1.0,
+    #     actions=[LoggerFunc('Starting Serial...'),serial_bridge]
+    # )
 
 
     camera_pub = Node(package='har_hardware', 
-    executable='camera_pub.py',
-    # parameters=[{'frame_id': 'lidar','angle_compensate':True }], 
+    executable='camera_pub.py', 
     output='screen')
 
-    cmd_bridge = Node(package='har_hardware', 
-    executable='cmd_vel_bridge.py',
-    # parameters=[{'frame_id': 'lidar','angle_compensate':True }], 
+    trapezoid_hazard_node = Node(package='har_perception', 
+    executable='hazplusyolo_debug.py',
     output='screen')
 
-    odom_pub = Node(package='har_hardware', 
-    executable='odom_pub.py',
-    # parameters=[{'frame_id': 'lidar','angle_compensate':True }], 
+    robot_base_node = Node(package='har_hardware', 
+    executable='robot_base_node.py',
+    parameters=[{'ticks_per_rev': 4680.0,'publish_serial_topics':False}], 
     output='screen')
 
-    serial_bridge = Node(package='har_hardware', 
-    executable='serial_bridge.py',
-    # parameters=[{'frame_id': 'lidar','angle_compensate':True }], 
-    output='screen')
-
-    hazard_node = Node(package='har_perception', 
-    executable='hazard_scan_node.py',
-    # parameters=[{'frame_id': 'lidar','angle_compensate':True }], 
-    output='screen')
-
-    serial_delayed_action = TimerAction(
-        period=5.0,
-        actions=[serial_bridge]
-    )
+    # ----------------------------------------------------
+    # Delayed Actions
+    # ----------------------------------------------------
 
     cam_delayed_action = TimerAction(
-        period=10.0,
-        actions=[camera_pub]
+        period=1.0,
+        actions=[LoggerFunc('**********************'),LoggerFunc('Publishing Camera...'),camera_pub,LoggerFunc('**********************')]
+    )
+
+    hazard_delayed_action = TimerAction(
+        period=20.0,
+        actions=[LoggerFunc('**********************'),LoggerFunc('Starting Hazard Detection...'),trapezoid_hazard_node,LoggerFunc('**********************')]
+    )
+
+    lidar_delayed_action = TimerAction(
+        period=25.0,
+        actions=[LoggerFunc('**********************'),LoggerFunc('Starting LiDAR...'),rplidar_launch_cmd,LoggerFunc('**********************')]
+    )
+
+    slam_delayed_action = TimerAction(
+        period=30.0,
+        actions=[LoggerFunc('**********************'),LoggerFunc('Starting SLAM...'),slam_launch_cmd,LoggerFunc('**********************')]
+    )
+
+    nav2_delayed_action = TimerAction(
+        period=25.0,
+        actions=[LoggerFunc('**********************'),LoggerFunc('Starting Nav2...'),nav2_launch_cmd,LoggerFunc('**********************')]
+    )
+
+    robot_comm_delayed = TimerAction(
+        period=0.0,
+        actions=[LoggerFunc('**********************'),LoggerFunc('Publishing serial...'),robot_base_node,LoggerFunc('**********************')]
     )
 
 
@@ -240,6 +267,7 @@ def generate_launch_description():
     # 7. Return LaunchDescription
     # ----------------------------------------------------
     return LaunchDescription([
+        LogInfo(msg='\n**********************************\nRobot launch started...\n**********************************\nDeclaring Global Commands...\n**********************************\n'),
         declare_use_sim_time_cmd,
         declare_world_file_cmd,
         declare_urdf_file_cmd,
@@ -247,14 +275,20 @@ def generate_launch_description():
         declare_nav2_params_file_cmd,
         declare_slam_delay_cmd,
         declare_nav2_delay_cmd,
+        LogInfo(msg='\n**********************************\nStarting Robot Hardware...\n**********************************\n'),
         # sim_launch_cmd,
+        # odom_pub,
+        # cmd_bridge,
+        # serial_delayed_action,
+        # hazard_node,
+        # trapezoid_hazard_node,
+        # rplidar_launch_cmd,
         hardware_rsp_node,
-        # cam_delayed_action,
-        odom_pub,
-        cmd_bridge,
-        serial_delayed_action,
-        hazard_node,
-        rplidar_launch_cmd,
+        cam_delayed_action,
+        hazard_delayed_action,
+        lidar_delayed_action,
         slam_delayed_action,
         nav2_delayed_action,
+        robot_comm_delayed,
+        LogInfo(msg='\n**********************************\nLaunch Sequence Loading Completed...\n**********************************\n'),
     ])

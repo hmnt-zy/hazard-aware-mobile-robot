@@ -17,8 +17,8 @@ amcl:
     laser_min_range: -1.0
     laser_model_type: "likelihood_field"
     max_beams: 60
-    max_particles: 2000
-    min_particles: 500
+    max_particles: 1000
+    min_particles: 300
     odom_frame_id: "odom"
     pf_err: 0.05
     pf_z: 0.99
@@ -78,10 +78,10 @@ bt_navigator:
 
     error_code_name_prefixes:
       - assisted_teleop
-      - backup
+      # - backup
       - compute_path
       - dock_robot
-      - drive_on_heading
+      # - drive_on_heading
       - follow_object
       - follow_path
       - nav_thru_poses
@@ -94,7 +94,7 @@ bt_navigator:
 
 controller_server:
   ros__parameters:
-    controller_frequency: 20.0
+    controller_frequency: 15.0
     costmap_update_timeout: 0.30
     transform_staleness_threshold: 0.0
     min_x_velocity_threshold: 0.001
@@ -134,125 +134,165 @@ controller_server:
       inversion_yaw_tolerance: 0.4
       minimum_rotation_angle: 0.785
       reject_unit_path: false
+    # FollowPath:
+    #   plugin: "nav2_mppi_controller::MPPIController"
+    #   time_steps: 30
+    #   model_dt: 0.067
+    #   model_delay_vx: 0.0
+    #   model_delay_vy: 0.0
+    #   model_delay_wz: 0.0
+    #   batch_size: 1000
+    #   open_loop: false
+    #   ax_max: 0.8
+    #   ax_min: -1.0
+    #   ay_max: 3.0
+    #   ay_min: -3.0
+    #   az_max: 1.5
+    #   vx_std: 0.15
+    #   vy_std: 0.2
+    #   wz_std: 0.4
+    #   vx_max: 0.1
+    #   vx_min: -0.0
+    #   vy_max: 0.0
+    #   wz_max: 1.2
+    #   iteration_count: 1
+    #   temperature: 0.3
+    #   gamma: 0.015
+    #   visualize: false  # adds heavy serialization
+    #   publish_optimal_trajectory: true
+    #   regenerate_noises: false
+    #   motion_model: "DiffDrive"
+    #   diff_drive:
+    #     plugin: "mppi::DiffDriveMotionModel"
+    #   TrajectoryVisualizer:
+    #     trajectory_step: 5
+    #     time_step: 3
+    #   TrajectoryValidator:
+    #     # The validator can be configured with additional parameters if needed.
+    #     plugin: "mppi::DefaultOptimalTrajectoryValidator"
+    #     collision_lookahead_time: 2.0  # Time to look ahead to check for collisions
+    #     consider_footprint: false  # Whether to consider the full robot's footprint (or circle) in trajectory validation collision checks
+    #   critics:
+    #     [
+    #       "ConstraintCritic",
+    #       "CostCritic",
+    #       "GoalCritic",
+    #       "GoalAngleCritic",
+    #       "PathAlignCritic",
+    #       "PathFollowCritic",
+    #       "PathAngleCritic",
+    #       "PreferForwardCritic",
+    #     ]
+    #   ConstraintCritic:
+    #     enabled: true
+    #     cost_power: 1
+    #     cost_weight: 4.0
+    #   GoalCritic:
+    #     enabled: true
+    #     cost_power: 1
+    #     cost_weight: 5.0
+    #     threshold_to_consider: 1.4
+    #   GoalAngleCritic:
+    #     enabled: true
+    #     cost_power: 1
+    #     cost_weight: 3.0
+    #     threshold_to_consider: 0.5
+    #   PreferForwardCritic:
+    #     enabled: true
+    #     cost_power: 1
+    #     cost_weight: 5.0
+    #     threshold_to_consider: 0.5
+    #   CostCritic:
+    #     enabled: true
+    #     cost_power: 1
+    #     cost_weight: 4.0
+    #     near_collision_cost: 253
+    #     critical_cost: 300.0
+    #     consider_footprint: false
+    #     collision_cost: 1000000.0
+    #     near_goal_distance: 1.0
+    #     trajectory_point_step: 2
+    #   PathAlignCritic:
+    #     enabled: true
+    #     cost_power: 1
+    #     cost_weight: 10.0
+    #     max_path_occupancy_ratio: 0.07
+    #     trajectory_point_step: 4
+    #     threshold_to_consider: 0.5
+    #     offset_from_furthest: 15
+    #     use_path_orientations: false
+    #   PathFollowCritic:
+    #     enabled: true
+    #     cost_power: 1
+    #     cost_weight: 5.0
+    #     offset_from_furthest: 5
+    #     threshold_to_consider: 1.4
+    #   PathAngleCritic:
+    #     enabled: true
+    #     cost_power: 1
+    #     cost_weight: 2.0
+    #     offset_from_furthest: 4
+    #     threshold_to_consider: 0.5
+    #     max_angle_to_furthest: 1.0
+    #     mode: 0
+    #   # TwirlingCritic:
+    #   #   enabled: true
+    #   #   twirling_cost_power: 1
+    #   #   twirling_cost_weight: 10.0
+    # DWB parameters
     FollowPath:
-      plugin: "nav2_mppi_controller::MPPIController"
-      time_steps: 56
-      model_dt: 0.05
-      model_delay_vx: 0.0
-      model_delay_vy: 0.0
-      model_delay_wz: 0.0
-      batch_size: 2000
-      open_loop: false
-      ax_max: 3.0
-      ax_min: -3.0
-      ay_max: 3.0
-      ay_min: -3.0
-      az_max: 3.5
-      vx_std: 0.2
-      vy_std: 0.2
-      wz_std: 0.4
-      vx_max: 0.5
-      vx_min: -0.35
-      vy_max: 0.5
-      wz_max: 1.9
-      iteration_count: 1
-      temperature: 0.3
-      gamma: 0.015
-      visualize: true
-      publish_optimal_trajectory: true
-      regenerate_noises: true
-      motion_model: "DiffDrive"
-      diff_drive:
-        plugin: "mppi::DiffDriveMotionModel"
-      TrajectoryVisualizer:
-        trajectory_step: 5
-        time_step: 3
-      TrajectoryValidator:
-        # The validator can be configured with additional parameters if needed.
-        plugin: "mppi::DefaultOptimalTrajectoryValidator"
-        collision_lookahead_time: 2.0  # Time to look ahead to check for collisions
-        consider_footprint: false  # Whether to consider the full robot's footprint (or circle) in trajectory validation collision checks
-      critics:
-        [
-          "ConstraintCritic",
-          "CostCritic",
-          "GoalCritic",
-          "GoalAngleCritic",
-          "PathAlignCritic",
-          "PathFollowCritic",
-          "PathAngleCritic",
-          "PreferForwardCritic",
-        ]
-      ConstraintCritic:
-        enabled: true
-        cost_power: 1
-        cost_weight: 4.0
-      GoalCritic:
-        enabled: true
-        cost_power: 1
-        cost_weight: 5.0
-        threshold_to_consider: 1.4
-      GoalAngleCritic:
-        enabled: true
-        cost_power: 1
-        cost_weight: 3.0
-        threshold_to_consider: 0.5
-      PreferForwardCritic:
-        enabled: true
-        cost_power: 1
-        cost_weight: 5.0
-        threshold_to_consider: 0.5
-      CostCritic:
-        enabled: true
-        cost_power: 1
-        cost_weight: 3.81
-        near_collision_cost: 253
-        critical_cost: 300.0
-        consider_footprint: false
-        collision_cost: 1000000.0
-        near_goal_distance: 1.0
-        trajectory_point_step: 2
-      PathAlignCritic:
-        enabled: true
-        cost_power: 1
-        cost_weight: 14.0
-        max_path_occupancy_ratio: 0.05
-        trajectory_point_step: 4
-        threshold_to_consider: 0.5
-        offset_from_furthest: 20
-        use_path_orientations: false
-      PathFollowCritic:
-        enabled: true
-        cost_power: 1
-        cost_weight: 5.0
-        offset_from_furthest: 5
-        threshold_to_consider: 1.4
-      PathAngleCritic:
-        enabled: true
-        cost_power: 1
-        cost_weight: 2.0
-        offset_from_furthest: 4
-        threshold_to_consider: 0.5
-        max_angle_to_furthest: 1.0
-        mode: 0
-      # TwirlingCritic:
-      #   enabled: true
-      #   twirling_cost_power: 1
-      #   twirling_cost_weight: 10.0
+      plugin: "dwb_core::DWBLocalPlanner"
+      debug_trajectory_details: False
+      min_vel_x: 0.0
+      min_vel_y: 0.0
+      max_vel_x: 0.08
+      max_vel_y: 0.0
+      max_vel_theta: 1.0
+      min_speed_xy: 0.0
+      max_speed_xy: 0.08
+      min_speed_theta: 0.15 # low speed changed
+      acc_lim_x: 0.8
+      acc_lim_y: 0.0
+      acc_lim_theta: 1.5
+      decel_lim_x: -1.0
+      decel_lim_y: 0.0
+      decel_lim_theta: -1.5
+      vx_samples: 11
+      vy_samples: 1
+      vtheta_samples: 21
+      sim_time: 1.2
+      linear_granularity: 0.05
+      angular_granularity: 0.025
+      transform_tolerance: 0.2
+      xy_goal_tolerance: 0.25
+      trans_stopped_velocity: 0.25
+      short_circuit_trajectory_evaluation: True
+      stateful: True
+      critics: ["RotateToGoal", "Oscillation", "BaseObstacle", "GoalAlign", "PathAlign", "PathDist", "GoalDist"]
+      BaseObstacle.scale: 0.02 #0.02
+      PathAlign.scale: 32.0
+      PathAlign.forward_point_distance: 0.1
+      GoalAlign.scale: 24.0
+      GoalAlign.forward_point_distance: 0.1
+      PathDist.scale: 20.0 # 32.0
+      GoalDist.scale: 24.0
+      RotateToGoal.scale: 32.0
+      RotateToGoal.slowing_factor: 5.0
+      RotateToGoal.lookahead_time: -1.0
 
 local_costmap:
   local_costmap:
     ros__parameters:
-      update_frequency: 5.0
-      publish_frequency: 2.0
+      update_frequency: 15.0
+      publish_frequency: 10.0
       global_frame: odom
       robot_base_frame: base_footprint
       rolling_window: true
-      width: 2
-      height: 2
-      resolution: 0.05
-      robot_radius: 0.15
-      plugins: ["voxel_layer", "inflation_layer"]
+      width: 1
+      height: 1
+      resolution: 0.025
+      robot_radius: 0.14
+      plugins: ["lidar_layer", "inflation_layer","hazard_layer","inflation_layer_hazard"]
       # filters: ["keepout_filter"]
       # keepout_filter:
       #   plugin: "nav2_costmap_2d::KeepoutFilter"
@@ -262,25 +302,13 @@ local_costmap:
       #   lethal_override_cost: 200
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 0.6
-        inflation_radius: 0.15
-      voxel_layer:
-        plugin: "nav2_costmap_2d::VoxelLayer"
+        cost_scaling_factor: 3.5
+        inflation_radius: 0.3
+      lidar_layer:
+        plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: true
-        publish_voxel_map: true
-        origin_z: 0.0
-        z_resolution: 0.05
-        z_voxels: 16
-        max_obstacle_height: 2.0
-        mark_threshold: 0
-        observation_sources: scan hazard_scan
+        observation_sources: scan
         scan:
-          # A relative topic will be appended to the parent of the local_costmap namespace.
-          # For example:
-          #   * User chosen namespace is `tb4`.
-          #   * User chosen topic is `scan`.
-          #   * Topic will be remapped to `/tb4/scan` without `local_costmap`.
-          #   * Use global topic `/scan` if you do not wish the node namespace to apply
           topic: /scan
           max_obstacle_height: 2.0
           clearing: true
@@ -290,21 +318,33 @@ local_costmap:
           raytrace_min_range: 0.0
           obstacle_max_range: 2.5
           obstacle_min_range: 0.0
+      hazard_layer:
+        plugin: "nav2_costmap_2d::ObstacleLayer"
+        observation_sources: hazard_scan
         hazard_scan:
           topic: /hazard/scan
+          min_obstacle_height: -0.20      # Allow slight TF/pitch jitter below z=0
           max_obstacle_height: 2.0
-          clearing: true
+          clearing: false
           marking: true
           data_type: "LaserScan"
-          raytrace_max_range: 3.0
-          raytrace_min_range: 0.0
-          obstacle_max_range: 2.5
-          obstacle_min_range: 0.0
-      static_layer:
-        plugin: "nav2_costmap_2d::StaticLayer"
-        map_subscribe_transient_local: true
+          observation_persistence: 8.0
+          raytrace_max_range: 1.0
+          raytrace_min_range: 0.10
+          obstacle_max_range: 1.0
+          obstacle_min_range: 0.10
+          inf_is_valid: false
+      inflation_layer_hazard:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        cost_scaling_factor: 6.0
+        inflation_radius: 0.2
+      # static_layer:
+      #   plugin: "nav2_costmap_2d::StaticLayer"
+      #   map_subscribe_transient_local: true
       always_send_full_costmap: true
       introspection_mode: "disabled"
+    
+      
 
 global_costmap:
   global_costmap:
@@ -313,7 +353,7 @@ global_costmap:
       publish_frequency: 1.0
       global_frame: map
       robot_base_frame: base_footprint
-      robot_radius: 0.15
+      robot_radius: 0.14
       resolution: 0.05
       track_unknown_space: true
       plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
@@ -355,7 +395,7 @@ global_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 3.0
-        inflation_radius: 0.5
+        inflation_radius: 0.45
       always_send_full_costmap: true
       introspection_mode: "disabled"
 
@@ -364,7 +404,7 @@ global_costmap:
 # file & provide full path to map below. If CLI map configuration or launch default is provided, that will be used.
 map_server:
   ros__parameters:
-    # yaml_filename: "src/beetlebot_navigation/maps/my_map.yaml" # Assuming your map is located here. Update this path if it's different.
+    yaml_filename: "/home/madhan/hazard_ws/src/har_slam/maps/map1.yaml" # Assuming your map is located here. Update this path if it's different.
     introspection_mode: "disabled"
 
 keepout_filter_mask_server:
@@ -404,7 +444,7 @@ map_saver:
 planner_server:
   ros__parameters:
     allow_partial_planning: false
-    expected_planner_frequency: 20.0
+    expected_planner_frequency: 1.0
     planner_plugins: ["GridBased"]
     costmap_update_timeout: 1.0
     introspection_mode: "disabled"
@@ -443,7 +483,7 @@ behavior_server:
     global_footprint_topic: global_costmap/published_footprint
     cycle_frequency: 10.0
     behavior_plugins:
-      ["spin", "backup", "drive_on_heading", "assisted_teleop", "wait"]
+      ["spin", "assisted_teleop", "wait", "backup", "drive_on_heading"]
     spin:
       plugin: "nav2_behaviors::Spin"
       simulate_ahead_time: 2.0
@@ -453,9 +493,9 @@ behavior_server:
     backup:
       plugin: "nav2_behaviors::BackUp"
       simulate_ahead_time: 2.0
-      acceleration_limit: 2.5
-      deceleration_limit: -2.5
-      minimum_speed: 0.10
+      acceleration_limit: 0.0 # 2.5
+      deceleration_limit: 0.0 #-2.5
+      minimum_speed: 0.0 # 0.10
     drive_on_heading:
       plugin: "nav2_behaviors::DriveOnHeading"
       simulate_ahead_time: 2.0
@@ -511,17 +551,17 @@ route_server:
 
 velocity_smoother:
   ros__parameters:
-    smoothing_frequency: 20.0
+    smoothing_frequency: 15.0
     scale_velocities: false
     feedback: "OPEN_LOOP"
-    max_velocity: [0.5, 0.0, 2.0]
-    min_velocity: [-0.5, 0.0, -2.0]
-    max_accel: [3.0, 0.0, 3.5]
-    max_decel: [-3.0, 0.0, -3.5]
+    max_velocity: [0.08, 0.0, 1.0]
+    min_velocity: [-0.0, 0.0, -1.2]
+    max_accel: [0.8, 0.0, 1.5]
+    max_decel: [-1.0, 0.0, -1.5]
     odom_topic: "odom"
     odom_duration: 0.1
     deadband_velocity: [0.0, 0.0, 0.0]
-    velocity_timeout: 1.0
+    velocity_timeout: 0.5
 
 collision_monitor:
   ros__parameters:
@@ -542,12 +582,16 @@ collision_monitor:
       type: "polygon"
       action_type: "approach"
       footprint_topic: "local_costmap/published_footprint"
-      time_before_collision: 1.2
+      time_before_collision: 0.5
       simulation_time_step: 0.1
       min_points: 6
       visualize: false
       enabled: true
-    observation_sources: ["scan"]
+    observation_sources: ["scan", "hazard_scan"]
+    hazard_scan:
+      type: "scan"
+      topic: "/hazard/scan"
+      enabled: true
     scan:
       type: "scan"
       topic: "scan"
@@ -555,38 +599,38 @@ collision_monitor:
       max_height: 2.0
       enabled: true
 
-docking_server:
-  ros__parameters:
-    controller_frequency: 50.0
-    initial_perception_timeout: 5.0
-    wait_charge_timeout: 5.0
-    dock_approach_timeout: 30.0
-    undock_linear_tolerance: 0.05
-    undock_angular_tolerance: 0.1
-    max_retries: 3
-    base_frame: "base_footprint"
-    fixed_frame: "odom"
-    dock_prestaging_tolerance: 0.5
-    introspection_mode: "disabled"
+# docking_server:
+#   ros__parameters:
+#     controller_frequency: 50.0
+#     initial_perception_timeout: 5.0
+#     wait_charge_timeout: 5.0
+#     dock_approach_timeout: 30.0
+#     undock_linear_tolerance: 0.05
+#     undock_angular_tolerance: 0.1
+#     max_retries: 3
+#     base_frame: "base_footprint"
+#     fixed_frame: "odom"
+#     dock_prestaging_tolerance: 0.5
+#     introspection_mode: "disabled"
 
-    # Types of docks
-    dock_plugins: ["simple_charging_dock"]
-    simple_charging_dock:
-      plugin: "opennav_docking::SimpleChargingDock"
-      docking_threshold: 0.05
-      staging_x_offset: -0.7
-      use_external_detection_pose: true
-      use_battery_status: false # true
-      use_stall_detection: false # true
-      dock_direction: "forward"
+#     # Types of docks
+#     dock_plugins: ["simple_charging_dock"]
+#     simple_charging_dock:
+#       plugin: "opennav_docking::SimpleChargingDock"
+#       docking_threshold: 0.05
+#       staging_x_offset: -0.7
+#       use_external_detection_pose: true
+#       use_battery_status: false # true
+#       use_stall_detection: false # true
+#       dock_direction: "forward"
 
-      external_detection_timeout: 1.0
-      external_detection_translation_x: -0.18
-      external_detection_translation_y: 0.0
-      external_detection_rotation_roll: -1.57
-      external_detection_rotation_pitch: -1.57
-      external_detection_rotation_yaw: 0.0
-      filter_coef: 0.1
+#       external_detection_timeout: 1.0
+#       external_detection_translation_x: -0.18
+#       external_detection_translation_y: 0.0
+#       external_detection_rotation_roll: -1.57
+#       external_detection_rotation_pitch: -1.57
+#       external_detection_rotation_yaw: 0.0
+#       filter_coef: 0.1
 
     # Dock instances
     # The following example illustrates configuring dock instances.
@@ -596,29 +640,29 @@ docking_server:
     #   frame: map
     #   pose: [0.0, 0.0, 0.0]
 
-    controller:
-      k_phi: 3.0
-      k_delta: 2.0
-      v_linear_min: 0.15
-      v_linear_max: 0.15
-      use_collision_detection: true
-      costmap_topic: "local_costmap/costmap_raw"
-      footprint_topic: "local_costmap/published_footprint"
-      transform_tolerance: 0.1
-      projection_time: 5.0
-      simulation_step: 0.1
-      dock_collision_threshold: 0.3
+    # controller:
+    #   k_phi: 3.0
+    #   k_delta: 2.0
+    #   v_linear_min: 0.15
+    #   v_linear_max: 0.15
+    #   use_collision_detection: true
+    #   costmap_topic: "local_costmap/costmap_raw"
+    #   footprint_topic: "local_costmap/published_footprint"
+    #   transform_tolerance: 0.1
+    #   projection_time: 5.0
+    #   simulation_step: 0.1
+    #   dock_collision_threshold: 0.3
 
-loopback_simulator:
-  ros__parameters:
-    base_frame_id: "base_footprint"
-    odom_frame_id: "odom"
-    map_frame_id: "map"
-    scan_frame_id: "base_scan" # tb4_loopback_simulator.launch.py remaps to 'rplidar_link'
-    update_duration: 0.02
-    scan_range_min: 0.05
-    scan_range_max: 30.0
-    scan_angle_min: -3.1415
-    scan_angle_max: 3.1415
-    scan_angle_increment: 0.02617
-    scan_use_inf: true
+# loopback_simulator:
+#   ros__parameters:
+#     base_frame_id: "base_footprint"
+#     odom_frame_id: "odom"
+#     map_frame_id: "map"
+#     scan_frame_id: "base_scan" # tb4_loopback_simulator.launch.py remaps to 'rplidar_link'
+#     update_duration: 0.02
+#     scan_range_min: 0.05
+#     scan_range_max: 30.0
+#     scan_angle_min: -3.1415
+#     scan_angle_max: 3.1415
+#     scan_angle_increment: 0.02617
+#     scan_use_inf: true

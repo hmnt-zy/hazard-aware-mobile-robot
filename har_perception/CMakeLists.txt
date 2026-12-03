@@ -16,7 +16,10 @@ install(DIRECTORY config launch
 )
 
 install(PROGRAMS
-  scripts/hazard_scan_node.py
+  # scripts/hazard_scan_node.py
+  # scripts/hazard_yolo_optimized.py
+  # scripts/hazard_plus_yolo.py
+  scripts/hazplusyolo_debug.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
