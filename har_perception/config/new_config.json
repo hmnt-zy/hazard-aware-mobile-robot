@@ -1,0 +1,9 @@
+{
+    "blur_slider": 10,
+    "actual_blur_kernel": 21,
+    "canny_min": 115,
+    "canny_max": 248,
+    "glare_cutoff": 195,
+    "glare_dilate": 0,
+    "saved_at": "2026-12-04 17:42:04"
+}

@@ -49,7 +49,7 @@ def generate_launch_description():
         'velocity_smoother',
         'collision_monitor',
         'bt_navigator',
-        'waypoint_follower',
+        # 'waypoint_follower',
         # 'docking_server',
     ]
 
@@ -296,13 +296,13 @@ def generate_launch_description():
                         parameters=[configured_params],
                         remappings=remappings,
                     ),
-                    ComposableNode(
-                        package='nav2_waypoint_follower',
-                        plugin='nav2_waypoint_follower::WaypointFollower',
-                        name='waypoint_follower',
-                        parameters=[configured_params],
-                        remappings=remappings,
-                    ),
+                    # ComposableNode(
+                    #     package='nav2_waypoint_follower',
+                    #     plugin='nav2_waypoint_follower::WaypointFollower',
+                    #     name='waypoint_follower',
+                    #     parameters=[configured_params],
+                    #     remappings=remappings,
+                    # ),
                     ComposableNode(
                         package='nav2_velocity_smoother',
                         plugin='nav2_velocity_smoother::VelocitySmoother',

@@ -19,7 +19,10 @@ install(PROGRAMS
   # scripts/hazard_scan_node.py
   # scripts/hazard_yolo_optimized.py
   # scripts/hazard_plus_yolo.py
-  scripts/hazplusyolo_debug.py
+  # scripts/hazplusyolo_debug.py
+  scripts/contour_hazard_node.py
+  scripts/yolo_ncnn_hazard_node.py
+  scripts/mbnet_hazard_node.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

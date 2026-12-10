@@ -148,6 +148,7 @@ def generate_launch_description():
                 'frame_id': 'laser',
                 'inverted': False,
                 'angle_compensate': True,
+                'auto_standby':True,
             }],
         )
 
@@ -187,6 +188,7 @@ def generate_launch_description():
         launch_arguments={
             'use_sim_time': use_sim_time,
             'params_file': nav2_params_file,
+            'use_composition': 'True',
         }.items()
     )
 
@@ -217,8 +219,12 @@ def generate_launch_description():
     executable='camera_pub.py', 
     output='screen')
 
-    trapezoid_hazard_node = Node(package='har_perception', 
-    executable='hazplusyolo_debug.py',
+    contour_hazard_node = Node(package='har_perception', 
+    executable='contour_hazard_node.py',
+    output='screen')
+
+    yolo_hazard_node = Node(package='har_perception', 
+    executable='yolo_ncnn_hazard_node.py',
     output='screen')
 
     robot_base_node = Node(package='har_hardware', 
@@ -237,16 +243,16 @@ def generate_launch_description():
 
     hazard_delayed_action = TimerAction(
         period=20.0,
-        actions=[LoggerFunc('**********************'),LoggerFunc('Starting Hazard Detection...'),trapezoid_hazard_node,LoggerFunc('**********************')]
+        actions=[LoggerFunc('**********************'),LoggerFunc('Starting Hazard Detection...'),contour_hazard_node,yolo_hazard_node,LoggerFunc('**********************')]
     )
 
     lidar_delayed_action = TimerAction(
-        period=25.0,
+        period=15.0,
         actions=[LoggerFunc('**********************'),LoggerFunc('Starting LiDAR...'),rplidar_launch_cmd,LoggerFunc('**********************')]
     )
 
     slam_delayed_action = TimerAction(
-        period=30.0,
+        period=20.0,
         actions=[LoggerFunc('**********************'),LoggerFunc('Starting SLAM...'),slam_launch_cmd,LoggerFunc('**********************')]
     )
 

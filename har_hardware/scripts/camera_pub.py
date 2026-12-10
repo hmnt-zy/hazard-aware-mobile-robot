@@ -42,15 +42,15 @@ class CameraPublisher(Node):
             self.camera_matrix = calibration['camera_matrix']
             self.dist_coeffs = calibration['dist_coeffs']
 
-            self.get_logger().info(
+            self.get_logger().debug(
                 f'Loaded calibration from: {calibration_file}'
             )
 
-            self.get_logger().info(
+            self.get_logger().debug(
                 f'Camera matrix:\n{self.camera_matrix}'
             )
 
-            self.get_logger().info(
+            self.get_logger().debug(
                 f'Distortion coefficients:\n{self.dist_coeffs}'
             )
 
@@ -85,7 +85,7 @@ class CameraPublisher(Node):
             self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
         )
 
-        self.get_logger().info(
+        self.get_logger().debug(
             f'Camera resolution: {self.width}x{self.height}'
         )
 
@@ -172,14 +172,9 @@ class CameraPublisher(Node):
         )
 
         self.get_logger().info(
-            'Publishing:'
+            'Publishing:  /camera/image_raw  &  /camera/camera_info'
         )
-        self.get_logger().info(
-            '  /camera/image_raw'
-        )
-        self.get_logger().info(
-            '  /camera/camera_info'
-        )
+        
 
     def publish_frame(self):
 

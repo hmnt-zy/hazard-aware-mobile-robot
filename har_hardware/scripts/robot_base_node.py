@@ -107,7 +107,7 @@ class RobotBaseNode(Node):
         self.read_thread = threading.Thread(target=self.read_serial_loop, daemon=True)
         self.read_thread.start()
 
-        self.get_logger().info(
+        self.get_logger().debug(
             f"robot_base_node started | serial_topics={self.publish_serial_topics} | "
             f"wheel_base={self.wheel_base}m | radius_L={self.wheel_radius_l}m | "
             f"radius_R={self.wheel_radius_r}m | ticks_per_rev={self.ticks_per_rev}"

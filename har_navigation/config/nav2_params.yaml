@@ -65,11 +65,13 @@ bt_navigator:
       search_window: 2.0
       transform_staleness_threshold: 0.0
     bt_search_directories:
-      - $(find-pkg-share nav2_bt_navigator)/behavior_trees
-      - $(find-pkg-share nav2_bt_navigator)/behavior_trees/subtrees
+      - "$(find-pkg-share har_navigation)/config"
+      - "$(find-pkg-share nav2_bt_navigator)/behavior_trees"
+      - "$(find-pkg-share nav2_bt_navigator)/behavior_trees/subtrees"
+    default_nav_to_pose_bt_xml: "$(find-pkg-share har_navigation)/config/custom_behaviour_tree.xml"
     # 'default_nav_through_poses_bt_xml' and 'default_nav_to_pose_bt_xml' are use defaults:
     # nav2_bt_navigator/navigate_to_pose_w_replanning_and_recovery.xml
-    # nav2_bt_navigator/navigate_through_poses_w_replanning_and_recovery.xml
+    # nav2_bt_na"vigator/navigate_through_poses_w_replanning_and_recovery.xml
     # They can be set here or via a RewrittenYaml remap from a parent launch file to Nav2.
 
     # plugin_lib_names is used to add custom BT plugins to the executor (vector of strings).
@@ -78,10 +80,10 @@ bt_navigator:
 
     error_code_name_prefixes:
       - assisted_teleop
-      # - backup
+      - backup
       - compute_path
       - dock_robot
-      # - drive_on_heading
+      - drive_on_heading
       - follow_object
       - follow_path
       - nav_thru_poses
@@ -111,8 +113,8 @@ controller_server:
     # Progress checker parameters
     progress_checker:
       plugin: "nav2_controller::SimpleProgressChecker"
-      required_movement_radius: 0.5
-      movement_time_allowance: 10.0
+      required_movement_radius: 0.15 # 0.5
+      movement_time_allowance: 15.0
     # Goal checker parameters
     #precise_goal_checker:
     #  plugin: "nav2_controller::SimpleGoalChecker"
@@ -122,8 +124,8 @@ controller_server:
     general_goal_checker:
       stateful: true
       plugin: "nav2_controller::SimpleGoalChecker"
-      xy_goal_tolerance: 0.25
-      yaw_goal_tolerance: 0.25
+      xy_goal_tolerance: 0.10
+      yaw_goal_tolerance: 0.10
       path_length_tolerance: 1.0
     PathHandler:
       plugin: "nav2_controller::FeasiblePathHandler"
@@ -239,60 +241,91 @@ controller_server:
     #   #   enabled: true
     #   #   twirling_cost_power: 1
     #   #   twirling_cost_weight: 10.0
-    # DWB parameters
+
+    # # DWB parameters
+    # FollowPath:
+    #   plugin: "dwb_core::DWBLocalPlanner"
+    #   debug_trajectory_details: False
+    #   min_vel_x: 0.0
+    #   min_vel_y: 0.0
+    #   max_vel_x: 0.06
+    #   max_vel_y: 0.0
+    #   max_vel_theta: 0.4
+    #   min_speed_xy: 0.0
+    #   max_speed_xy: 0.06
+    #   min_speed_theta: 0.15 # low speed changed
+    #   acc_lim_x: 0.6
+    #   acc_lim_y: 0.0
+    #   acc_lim_theta: 0.5
+    #   decel_lim_x: -1.0
+    #   decel_lim_y: 0.0
+    #   decel_lim_theta: -0.5
+    #   vx_samples: 11
+    #   vy_samples: 1
+    #   vtheta_samples: 21
+    #   sim_time: 2.0
+    #   linear_granularity: 0.025 # 0.05
+    #   angular_granularity: 0.025
+
+    #   prune_plan: True
+    #   prune_distance: 1.0
+    #   forward_prune_distance: 1.0
+
+    #   transform_tolerance: 0.2
+    #   xy_goal_tolerance: 0.1 # 0.25
+    #   trans_stopped_velocity: 0.03 #0.25
+    #   short_circuit_trajectory_evaluation: True
+    #   stateful: True
+    #   critics: ["RotateToGoal", "Oscillation", "BaseObstacle", "GoalAlign", "PathAlign", "PathDist", "GoalDist"]
+    #   BaseObstacle.scale: 5.0 #0.02
+    #   PathAlign.scale: 40.0 # 32.0
+    #   PathAlign.forward_point_distance: 0.1 # 0.1
+    #   GoalAlign.scale: 4.0  # 24.0
+    #   GoalAlign.forward_point_distance: 0.15 # 0.1
+    #   PathDist.scale: 100.0 # 32.0
+    #   GoalDist.scale: 6.0 # 24.0
+    #   RotateToGoal.scale: 32.0
+    #   RotateToGoal.slowing_factor: 1.5 # 5.0
+    #   RotateToGoal.lookahead_time: -1.0
+    
     FollowPath:
-      plugin: "dwb_core::DWBLocalPlanner"
-      debug_trajectory_details: False
-      min_vel_x: 0.0
-      min_vel_y: 0.0
-      max_vel_x: 0.08
-      max_vel_y: 0.0
-      max_vel_theta: 1.0
-      min_speed_xy: 0.0
-      max_speed_xy: 0.08
-      min_speed_theta: 0.15 # low speed changed
-      acc_lim_x: 0.8
-      acc_lim_y: 0.0
-      acc_lim_theta: 1.5
-      decel_lim_x: -1.0
-      decel_lim_y: 0.0
-      decel_lim_theta: -1.5
-      vx_samples: 11
-      vy_samples: 1
-      vtheta_samples: 21
-      sim_time: 1.2
-      linear_granularity: 0.05
-      angular_granularity: 0.025
+      plugin: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
+      desired_linear_vel: 0.06               # Keeps forward speed fixed at 0.06 m/s
+      lookahead_dist: 0.25                   # Short lookahead (25 cm) locks tightly onto the global path
+      min_lookahead_dist: 0.15               # Minimum lookahead for tight bends at 0.06 m/s
+      max_lookahead_dist: 0.40               # Maximum lookahead for straight segments
+      lookahead_time: 1.5                    # Scales lookahead dynamically when velocity-scaled lookahead is enabled
+      rotate_to_heading_angular_vel: 0.40    # Fast, controlled in-place rotation speed (~26 deg/s, safe for camera)
       transform_tolerance: 0.2
-      xy_goal_tolerance: 0.25
-      trans_stopped_velocity: 0.25
-      short_circuit_trajectory_evaluation: True
-      stateful: True
-      critics: ["RotateToGoal", "Oscillation", "BaseObstacle", "GoalAlign", "PathAlign", "PathDist", "GoalDist"]
-      BaseObstacle.scale: 0.02 #0.02
-      PathAlign.scale: 32.0
-      PathAlign.forward_point_distance: 0.1
-      GoalAlign.scale: 24.0
-      GoalAlign.forward_point_distance: 0.1
-      PathDist.scale: 20.0 # 32.0
-      GoalDist.scale: 24.0
-      RotateToGoal.scale: 32.0
-      RotateToGoal.slowing_factor: 5.0
-      RotateToGoal.lookahead_time: -1.0
+      use_velocity_scaled_lookahead_dist: false # False keeps lookahead fixed at 0.25 m instead of shrinking too much at 0.06 m/s
+      min_approach_linear_velocity: 0.04     # Prevents creeping below motor deadband right before the goal
+      approach_velocity_scaling_dist: 0.25   # Starts gentle deceleration 25 cm before the goal
+      use_collision_detection: true          # Stops cleanly if an obstacle enters the forward projection
+      max_allowed_time_to_collision_up_to_carrot: 2.0 #2.0
+      use_regulated_linear_velocity_scaling: true # Slows down slightly on sharp curves so camera stays steady
+      use_cost_regulated_linear_velocity_scaling: false # False prevents premature slowdowns near outer inflation zones
+      regulated_linear_scaling_min_radius: 0.40   # Turning radius threshold below which linear speed scales down
+      regulated_linear_scaling_min_speed: 0.04 # 0.04    # Floor speed on sharp turns so motors never stall
+      use_rotate_to_heading: true            # Enables dedicated in-place rotation at path start and goal end
+      allow_reversing: false
+      rotate_to_heading_min_angle: 0.17      # ~23 degrees: triggers clean in-place rotation when heading error exceeds this
+      max_angular_accel: 1.0 # 0.5           # Ramps angular velocity up briskly for in-place turns
+      max_robot_pose_search_dist: 1.0
+      use_interpolation: true
 
 local_costmap:
   local_costmap:
     ros__parameters:
       update_frequency: 15.0
-      publish_frequency: 10.0
+      publish_frequency: 5.0
       global_frame: odom
       robot_base_frame: base_footprint
       rolling_window: true
-      width: 1
-      height: 1
+      width: 2
+      height: 2
       resolution: 0.025
-      robot_radius: 0.14
-      plugins: ["lidar_layer", "inflation_layer","hazard_layer","inflation_layer_hazard"]
+      robot_radius: 0.12
+      plugins: ["lidar_layer","contour_hazard_layer","inflation_layer_hazard"]   # , "inflation_layer","yolo_hazard_layer"
       # filters: ["keepout_filter"]
       # keepout_filter:
       #   plugin: "nav2_costmap_2d::KeepoutFilter"
@@ -302,8 +335,8 @@ local_costmap:
       #   lethal_override_cost: 200
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 3.5
-        inflation_radius: 0.3
+        cost_scaling_factor: 8.0
+        inflation_radius: 0.05
       lidar_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: true
@@ -318,17 +351,33 @@ local_costmap:
           raytrace_min_range: 0.0
           obstacle_max_range: 2.5
           obstacle_min_range: 0.0
-      hazard_layer:
+      contour_hazard_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
-        observation_sources: hazard_scan
-        hazard_scan:
-          topic: /hazard/scan
+        observation_sources: contour_scan
+        contour_scan:
+          topic: /hazard/contour_scan
           min_obstacle_height: -0.20      # Allow slight TF/pitch jitter below z=0
           max_obstacle_height: 2.0
           clearing: false
           marking: true
           data_type: "LaserScan"
-          observation_persistence: 8.0
+          observation_persistence: 2.0
+          raytrace_max_range: 1.0
+          raytrace_min_range: 0.10
+          obstacle_max_range: 1.0
+          obstacle_min_range: 0.10
+          inf_is_valid: false
+      yolo_hazard_layer:
+        plugin: "nav2_costmap_2d::ObstacleLayer"
+        observation_sources: yolo_scan
+        yolo_scan:
+          topic: /hazard/yolo_scan
+          min_obstacle_height: -0.20      # Allow slight TF/pitch jitter below z=0
+          max_obstacle_height: 2.0
+          clearing: false
+          marking: true
+          data_type: "LaserScan"
+          observation_persistence: 4.0
           raytrace_max_range: 1.0
           raytrace_min_range: 0.10
           obstacle_max_range: 1.0
@@ -337,7 +386,7 @@ local_costmap:
       inflation_layer_hazard:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 6.0
-        inflation_radius: 0.2
+        inflation_radius: 0.17
       # static_layer:
       #   plugin: "nav2_costmap_2d::StaticLayer"
       #   map_subscribe_transient_local: true
@@ -353,10 +402,10 @@ global_costmap:
       publish_frequency: 1.0
       global_frame: map
       robot_base_frame: base_footprint
-      robot_radius: 0.14
+      robot_radius: 0.12
       resolution: 0.05
       track_unknown_space: true
-      plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
+      plugins: ["static_layer", "obstacle_layer","contour_hazard_layer", "inflation_layer"]
       # filters: ["keepout_filter", "speed_filter"]
       # keepout_filter:
       #   plugin: "nav2_costmap_2d::KeepoutFilter"
@@ -392,10 +441,26 @@ global_costmap:
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_subscribe_transient_local: true
+      contour_hazard_layer:
+        plugin: "nav2_costmap_2d::ObstacleLayer"
+        observation_sources: contour_scan
+        contour_scan:
+          topic: /hazard/contour_scan
+          min_obstacle_height: -0.20      # Allow slight TF/pitch jitter below z=0
+          max_obstacle_height: 2.0
+          clearing: false
+          marking: true
+          data_type: "LaserScan"
+          observation_persistence: 20.0
+          raytrace_max_range: 1.0
+          raytrace_min_range: 0.10
+          obstacle_max_range: 1.0
+          obstacle_min_range: 0.10
+          inf_is_valid: false
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 3.0
-        inflation_radius: 0.45
+        cost_scaling_factor: 5.0
+        inflation_radius: 0.18
       always_send_full_costmap: true
       introspection_mode: "disabled"
 
@@ -487,9 +552,9 @@ behavior_server:
     spin:
       plugin: "nav2_behaviors::Spin"
       simulate_ahead_time: 2.0
-      max_rotational_vel: 1.0
-      min_rotational_vel: 0.4
-      rotational_acc_lim: 3.2
+      max_rotational_vel: 0.38
+      min_rotational_vel: 0.15
+      rotational_acc_lim: 0.50
     backup:
       plugin: "nav2_behaviors::BackUp"
       simulate_ahead_time: 2.0
@@ -549,18 +614,32 @@ route_server:
     CostmapScorer:
       plugin: "nav2_route::CostmapScorer"
 
+# velocity_smoother:   # dwb
+#   ros__parameters:
+#     smoothing_frequency: 15.0
+#     scale_velocities: false
+#     feedback: "OPEN_LOOP"
+#     max_velocity: [0.06, 0.0, 0.4]
+#     min_velocity: [-0.0, 0.0, -1.2]
+#     max_accel: [1.0, 0.0, 0.5]
+#     max_decel: [-1.0, 0.0, -1.5]
+#     odom_topic: "odom"
+#     odom_duration: 0.1
+#     deadband_velocity: [0.0, 0.0, 0.0]
+#     velocity_timeout: 0.5
+
 velocity_smoother:
   ros__parameters:
-    smoothing_frequency: 15.0
+    smoothing_frequency: 20.0             # Slightly smoother output (or keep 15.0)
     scale_velocities: false
     feedback: "OPEN_LOOP"
-    max_velocity: [0.08, 0.0, 1.0]
-    min_velocity: [-0.0, 0.0, -1.2]
-    max_accel: [0.8, 0.0, 1.5]
-    max_decel: [-1.0, 0.0, -1.5]
+    max_velocity: [0.08, 0.0, 0.55]       # Raised x from 0.06 -> 0.08 and theta from 0.4 -> 0.55
+    min_velocity: [0.0, 0.0, -0.55]       # Symmetric negative theta limit (capped at -0.55 for camera safety)
+    max_accel: [1.0, 0.0, 1.5]            # Raised theta accel from 0.5 -> 1.5 so turns ramp up briskly
+    max_decel: [-1.0, 0.0, -1.5]          # Matched to max_accel for crisp stopping
     odom_topic: "odom"
     odom_duration: 0.1
-    deadband_velocity: [0.0, 0.0, 0.0]
+    deadband_velocity: [0.0, 0.0, 0.0]   # Optional: floors tiny non-zero theta commands at your motor deadband (0.25 rad/s)
     velocity_timeout: 0.5
 
 collision_monitor:
@@ -582,15 +661,15 @@ collision_monitor:
       type: "polygon"
       action_type: "approach"
       footprint_topic: "local_costmap/published_footprint"
-      time_before_collision: 0.5
-      simulation_time_step: 0.1
+      time_before_collision: 2.0 # 0.5
+      simulation_time_step: 0.2 # 0.1
       min_points: 6
       visualize: false
       enabled: true
     observation_sources: ["scan", "hazard_scan"]
     hazard_scan:
       type: "scan"
-      topic: "/hazard/scan"
+      topic: "/hazard/contour_scan"
       enabled: true
     scan:
       type: "scan"
