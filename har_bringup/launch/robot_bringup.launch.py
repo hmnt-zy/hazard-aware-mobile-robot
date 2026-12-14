@@ -17,6 +17,7 @@ def generate_launch_description():
     # 1. Launch Configurations
     # ----------------------------------------------------
     use_sim_time = LaunchConfiguration('use_sim_time')
+    use_composition = LaunchConfiguration('use_composition')
     world_file = LaunchConfiguration('world_file')
     urdf_file = LaunchConfiguration('urdf_file')
     slam_params_file = LaunchConfiguration('slam_params_file')
@@ -46,6 +47,11 @@ def generate_launch_description():
         'use_sim_time',
         default_value='false',
         description='Use simulation (Gazebo) clock if true, hardware clock if false'
+    )
+    declare_use_composition_cmd = DeclareLaunchArgument(
+        'use_composition',
+        default_value='True',
+        description='Use composition for navigation nodes if True'
     )
 
     declare_world_file_cmd = DeclareLaunchArgument(
@@ -125,36 +131,6 @@ def generate_launch_description():
         condition=UnlessCondition(use_sim_time)
     )
 
-    # rplidar_launch_cmd = IncludeLaunchDescription(
-    #     PythonLaunchDescriptionSource([
-    #         PathJoinSubstitution([
-    #             FindPackageShare('rplidar_ros'),
-    #             'launch',
-    #             'rplidar.launch.py'
-    #         ])
-    #     ]),
-    #     condition=UnlessCondition(use_sim_time)
-    # )
-
-    rplidar_launch_cmd = Node(
-            name='rplidar_composition',
-            package='rplidar_ros',
-            executable='rplidar_composition',
-            output='screen',
-            parameters=[{
-                'serial_port': '/dev/lidar',
-                'serial_baudrate': 115200,  # A1 / A2
-                # 'serial_baudrate': 256000, # A3
-                'frame_id': 'laser',
-                'inverted': False,
-                'angle_compensate': True,
-                'auto_standby':True,
-            }],
-        )
-
-
-
-
     # ----------------------------------------------------
     # 5. SLAM Launch (har_slam)
     #    Delayed to ensure clock/hardware/scan data is alive
@@ -188,43 +164,31 @@ def generate_launch_description():
         launch_arguments={
             'use_sim_time': use_sim_time,
             'params_file': nav2_params_file,
-            'use_composition': 'True',
+            'use_composition': use_composition,
         }.items()
     )
 
-    # cmd_bridge = Node(package='har_hardware', 
-    # executable='cmd_vel_bridge.py',
-    # parameters=[{'ticks_per_rev': 4680.0}], 
-    # output='screen')
-
-    # odom_pub = Node(package='har_hardware', 
-    # executable='odom_pub.py',
-    # output='screen')
-
-    # serial_bridge = Node(package='har_hardware', 
-    # executable='serial_bridge.py',
-    # output='screen')
-
-    # hazard_node = Node(package='har_perception', 
-    # executable='hazard_scan_node.py',
-    # output='screen')
-
-    # serial_delayed_action = TimerAction(
-    #     period=1.0,
-    #     actions=[LoggerFunc('Starting Serial...'),serial_bridge]
-    # )
-
-
-    camera_pub = Node(package='har_hardware', 
-    executable='camera_pub.py', 
-    output='screen')
+    # ----------------------------------------------------
+    # 7. Perception Nodes (har_perception)
+    #     
+    # ----------------------------------------------------
 
     contour_hazard_node = Node(package='har_perception', 
-    executable='contour_hazard_node.py',
+    executable='contour_hazard_3.py',
+    parameters=[{'detect_wet_glare':True}], 
     output='screen')
 
     yolo_hazard_node = Node(package='har_perception', 
     executable='yolo_ncnn_hazard_node.py',
+    output='screen')
+
+    # ----------------------------------------------------
+    # 8. Hardware Nodes (har_hardware)
+    #    
+    # ----------------------------------------------------
+
+    camera_pub = Node(package='har_hardware', 
+    executable='camera_pub.py', 
     output='screen')
 
     robot_base_node = Node(package='har_hardware', 
@@ -232,12 +196,28 @@ def generate_launch_description():
     parameters=[{'ticks_per_rev': 4680.0,'publish_serial_topics':False}], 
     output='screen')
 
+    rplidar_launch_cmd = Node(
+            name='rplidar_composition',
+            package='rplidar_ros',
+            executable='rplidar_composition',
+            output='screen',
+            parameters=[{
+                'serial_port': '/dev/lidar',
+                'serial_baudrate': 115200,  # A1 / A2
+                # 'serial_baudrate': 256000, # A3
+                'frame_id': 'laser',
+                'inverted': False,
+                'angle_compensate': True,
+                'auto_standby':True,
+            }],
+        )
+
     # ----------------------------------------------------
-    # Delayed Actions
+    # 9. Delayed Actions
     # ----------------------------------------------------
 
     cam_delayed_action = TimerAction(
-        period=1.0,
+        period=10.0,
         actions=[LoggerFunc('**********************'),LoggerFunc('Publishing Camera...'),camera_pub,LoggerFunc('**********************')]
     )
 
@@ -247,7 +227,7 @@ def generate_launch_description():
     )
 
     lidar_delayed_action = TimerAction(
-        period=15.0,
+        period=0.0,
         actions=[LoggerFunc('**********************'),LoggerFunc('Starting LiDAR...'),rplidar_launch_cmd,LoggerFunc('**********************')]
     )
 
@@ -262,7 +242,7 @@ def generate_launch_description():
     )
 
     robot_comm_delayed = TimerAction(
-        period=0.0,
+        period=5.0,
         actions=[LoggerFunc('**********************'),LoggerFunc('Publishing serial...'),robot_base_node,LoggerFunc('**********************')]
     )
 
@@ -270,11 +250,12 @@ def generate_launch_description():
 
 
     # ----------------------------------------------------
-    # 7. Return LaunchDescription
+    # 10. Return LaunchDescription
     # ----------------------------------------------------
     return LaunchDescription([
         LogInfo(msg='\n**********************************\nRobot launch started...\n**********************************\nDeclaring Global Commands...\n**********************************\n'),
         declare_use_sim_time_cmd,
+        declare_use_composition_cmd,
         declare_world_file_cmd,
         declare_urdf_file_cmd,
         declare_slam_params_file_cmd,
@@ -282,13 +263,6 @@ def generate_launch_description():
         declare_slam_delay_cmd,
         declare_nav2_delay_cmd,
         LogInfo(msg='\n**********************************\nStarting Robot Hardware...\n**********************************\n'),
-        # sim_launch_cmd,
-        # odom_pub,
-        # cmd_bridge,
-        # serial_delayed_action,
-        # hazard_node,
-        # trapezoid_hazard_node,
-        # rplidar_launch_cmd,
         hardware_rsp_node,
         cam_delayed_action,
         hazard_delayed_action,

@@ -12,6 +12,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, LaserScan, Image
+from nav2_msgs.msg import SpeedLimit
 from std_msgs.msg import String
 from cv_bridge import CvBridge
 from ament_index_python import get_package_share_directory
@@ -64,6 +65,7 @@ class TemporalContourFilter:
                 ]
                 track["polygon"] = det["polygon"]
                 track["contact_poly"] = det["contact_poly"]
+                track["hazard_type"] = det["hazard_type"]
                 track["hits"] = min(track["hits"] + 1, 15)
                 track["misses"] = 0
                 matched.add(best_idx)
@@ -79,6 +81,7 @@ class TemporalContourFilter:
                     "bbox": [float(v) for v in det["bbox"]],
                     "polygon": det["polygon"],
                     "contact_poly": det["contact_poly"],
+                    "hazard_type": det["hazard_type"],
                     "hits": 1,
                     "misses": 0,
                 })
@@ -112,10 +115,19 @@ class ContourHazardNode(Node):
         self.declare_parameter('use_color_edges', False)
         self.declare_parameter('enable_gui', False)
 
+        # Wet / Glare Direct SpeedLimit Publishing
+        self.declare_parameter('detect_wet_glare', True)
+        self.declare_parameter('speed_limit_topic', '/speed_limit')
+        self.declare_parameter('wet_speed_limit_pct', 50.0)   # 50.0 = cap speed at 50% of max
+        self.declare_parameter('wet_max_saturation', 45)
+        self.declare_parameter('wet_min_area', 900)
+        self.declare_parameter('wet_use_adaptive_contrast', False)
+        self.declare_parameter('wet_contrast_delta', 35)
+
         # Debug image
         self.declare_parameter('publish_debug_image', True)
         self.declare_parameter('debug_image_topic', '/hazard/contour_debug_image')
-        self.declare_parameter('debug_scale', 0.5)
+        self.declare_parameter('debug_scale', 0.4)
 
         # Compute throttling
         self.declare_parameter('process_rate_hz', 15.0)
@@ -140,14 +152,14 @@ class ContourHazardNode(Node):
 
         # Detection Trapezoid
         self.declare_parameter('trapezoid_min_dist', 0.15)
-        self.declare_parameter('trapezoid_max_dist', 1.0)
-        self.declare_parameter('trapezoid_width', 0.50)
+        self.declare_parameter('trapezoid_max_dist', 0.45)
+        self.declare_parameter('trapezoid_width', 0.45)
 
         # Floor Transition Filters
         self.declare_parameter('max_aspect_ratio', 10.0)
         self.declare_parameter('min_pixel_height', 10)
 
-        # LaserScan output
+        # LaserScan output (solid edges)
         self.declare_parameter('scan_topic', '/hazard/contour_scan')
         self.declare_parameter('scan_frame_id', 'base_footprint')
         self.declare_parameter('scan_angle_min_deg', -45.0)
@@ -165,6 +177,14 @@ class ContourHazardNode(Node):
         self.override_vision_config = bool(self.get_parameter('override_vision_config').value)
         self.use_color_edges = bool(self.get_parameter('use_color_edges').value)
         self.enable_gui = bool(self.get_parameter('enable_gui').value)
+
+        self.detect_wet_glare = bool(self.get_parameter('detect_wet_glare').value)
+        self.speed_limit_topic = self.get_parameter('speed_limit_topic').value
+        self.wet_speed_limit_pct = float(self.get_parameter('wet_speed_limit_pct').value)
+        self.wet_max_saturation = int(self.get_parameter('wet_max_saturation').value)
+        self.wet_min_area = int(self.get_parameter('wet_min_area').value)
+        self.wet_use_adaptive = bool(self.get_parameter('wet_use_adaptive_contrast').value)
+        self.wet_contrast_delta = int(self.get_parameter('wet_contrast_delta').value)
 
         self.publish_debug = bool(self.get_parameter('publish_debug_image').value)
         self.debug_topic = self.get_parameter('debug_image_topic').value
@@ -205,8 +225,15 @@ class ContourHazardNode(Node):
         self.scan_rmax = float(self.get_parameter('scan_range_max').value)
         self.scan_n = int(round((self.scan_amax - self.scan_amin) / self.scan_inc)) + 1
 
-        # Publishers
+        # Publishers (RELIABLE default QoS matches controller_server's SpeedLimit subscription)
         self.scan_pub = self.create_publisher(LaserScan, self.scan_topic, qos_profile_sensor_data)
+        self.speed_limit_pub = None
+        if self.detect_wet_glare:
+            self.speed_limit_pub = self.create_publisher(SpeedLimit, self.speed_limit_topic, 10)
+
+        self._last_speed_limit = None
+        self._last_speed_pub_sec = 0.0
+
         self.debug_pub = None
         if self.publish_debug:
             self.debug_pub = self.create_publisher(Image, self.debug_topic, qos_profile_sensor_data)
@@ -257,8 +284,9 @@ class ContourHazardNode(Node):
 
         self.timer = self.create_timer(1.0 / self.process_rate_hz, self.process_frame)
         self.get_logger().info(
-            f"Contour Hazard Node Ready ({self.process_rate_hz} Hz)! Publishing {self.scan_topic} "
-            f"(yolo_exclusion={self.use_yolo_exclusion})"
+            f"Contour Hazard Node Ready ({self.process_rate_hz} Hz)! "
+            f"Edges -> {self.scan_topic} | Wet SpeedLimit -> "
+            f"{f'{self.speed_limit_topic} ({self.wet_speed_limit_pct}% cap)' if self.detect_wet_glare else 'disabled'}"
         )
 
     # ------------------------------------------------------------------ geometry
@@ -419,7 +447,81 @@ class ContourHazardNode(Node):
             mask[y1:y2, x1:x2] = 0
         return mask
 
+    # ------------------------------------------------------------------ wet glare & speed limit helpers
+    def _build_wet_glare_mask(self, roi, gray_roi, roi_free_mask, close_k):
+        hsv_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        sat_mask = hsv_roi[:, :, 1] <= self.wet_max_saturation
+
+        if self.wet_use_adaptive:
+            local_bg = cv2.GaussianBlur(gray_roi, (51, 51), 0)
+            bright_mask = cv2.subtract(gray_roi, local_bg) >= self.wet_contrast_delta
+        else:
+            bright_mask = hsv_roi[:, :, 2] >= self.cfg["glare_cutoff"]
+
+        wet_mask = np.where(sat_mask & bright_mask, 255, 0).astype(np.uint8)
+        wet_mask = cv2.bitwise_and(wet_mask, roi_free_mask)
+
+        wet_open_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        wet_mask = cv2.morphologyEx(wet_mask, cv2.MORPH_OPEN, wet_open_k)
+        wet_mask = cv2.morphologyEx(wet_mask, cv2.MORPH_CLOSE, close_k)
+        return wet_mask
+
+    def _project_polygon_to_ground(self, poly_uv):
+        map_pts = []
+        img_pts = []
+        for (u, v) in poly_uv:
+            if v < self.scan_min_v:
+                continue
+            lat_x, fwd_z = self.pixel_to_metric_ground(u, v)
+            if (lat_x is not None and fwd_z is not None and
+                    self.trap_min_dist <= fwd_z <= self.trap_max_dist and
+                    abs(lat_x) <= self.trap_half_width):
+                map_pts.append((fwd_z + self.cam_x, -lat_x + self.cam_y))
+                img_pts.append((int(round(u)), int(round(v))))
+        return map_pts, img_pts
+
+    def publish_speed_limit(self, wet_detected, stamp):
+        if self.speed_limit_pub is None:
+            return
+
+        target_limit = float(self.wet_speed_limit_pct) if wet_detected else 0.0
+        now_sec = stamp.sec + stamp.nanosec * 1e-9
+
+        # Publish immediately on state transition, plus a 1 Hz heartbeat
+        if target_limit != self._last_speed_limit or (now_sec - self._last_speed_pub_sec) >= 1.0:
+            msg = SpeedLimit()
+            msg.header.stamp = stamp
+            msg.header.frame_id = self.scan_frame
+            msg.percentage = True
+            msg.speed_limit = target_limit
+            self.speed_limit_pub.publish(msg)
+            self._last_speed_limit = target_limit
+            self._last_speed_pub_sec = now_sec
+
     # ------------------------------------------------------------------ scan helpers
+    def _init_empty_ranges(self):
+        ranges = [float('nan')] * self.scan_n
+        fov_half_angle = math.atan2(self.trap_half_width, self.trap_min_dist + self.cam_x)
+        for i in range(self.scan_n):
+            a = self.scan_amin + i * self.scan_inc
+            if abs(a) <= fov_half_angle:
+                ranges[i] = float('inf')
+        return ranges
+
+    def _build_scan_msg(self, ranges, stamp):
+        scan = LaserScan()
+        scan.header.stamp = stamp
+        scan.header.frame_id = self.scan_frame
+        scan.angle_min = float(self.scan_amin)
+        scan.angle_max = float(self.scan_amin + (self.scan_n - 1) * self.scan_inc)
+        scan.angle_increment = float(self.scan_inc)
+        scan.time_increment = 0.0
+        scan.scan_time = 1.0 / self.process_rate_hz
+        scan.range_min = float(self.scan_rmin)
+        scan.range_max = float(self.scan_rmax)
+        scan.ranges = ranges
+        return scan
+
     def extract_lower_contact_polyline(self, cnt, bbox):
         bx, by, bw, bh = bbox
         local_mask = np.zeros((bh, bw), dtype=np.uint8)
@@ -524,14 +626,8 @@ class ContourHazardNode(Node):
         draw_debug = self.enable_gui or publish_dbg_now
 
         frame = cv2.remap(raw_frame, self.map1, self.map2, interpolation=cv2.INTER_LINEAR)
-        ranges = [float('nan')] * self.scan_n
-
-        # Mark only rays inside the actual camera trapezoid as 'inf' (observed free space)
-        fov_half_angle = math.atan2(self.trap_half_width, self.trap_min_dist + self.cam_x)
-        for i in range(self.scan_n):
-            a = self.scan_amin + i * self.scan_inc
-            if abs(a) <= fov_half_angle:
-                ranges[i] = float('inf')
+        edge_ranges = self._init_empty_ranges()
+        wet_detected = False
 
         yolo_exclusion_mask = self._build_yolo_exclusion_mask()
 
@@ -539,7 +635,7 @@ class ContourHazardNode(Node):
             for yx, yy, yw, yh in self._yolo_boxes:
                 cv2.rectangle(frame, (yx, yy), (yx + yw, yy + yh), (255, 140, 0), 1)
 
-        # Canny Contour Detection on unmasked regions
+        # Canny Contour + Wet Glare Detection on unmasked regions
         roi = frame[self.safe_horizon_y:self.img_h, 0:self.img_w]
         if roi.size > 0:
             roi_free_mask = cv2.bitwise_and(
@@ -557,6 +653,12 @@ class ContourHazardNode(Node):
             edges[:5, :] = 0
             edges_cleaned = cv2.bitwise_and(edges, edges, mask=roi_free_mask)
 
+            close_k = cv2.getStructuringElement(
+                cv2.MORPH_RECT,
+                (self.cfg["actual_close_kernel"], self.cfg["actual_close_kernel"])
+            )
+
+            # Suppress all high-brightness glare borders from Canny edges so glare never leaks into contour_scan
             _, glare_mask = cv2.threshold(gray_roi, self.cfg["glare_cutoff"], 255, cv2.THRESH_BINARY)
             if self.cfg["glare_dilate"] > 0:
                 glare_k = cv2.getStructuringElement(
@@ -566,14 +668,17 @@ class ContourHazardNode(Node):
                 glare_mask = cv2.dilate(glare_mask, glare_k)
             edges_cleaned[glare_mask > 0] = 0
 
-            close_k = cv2.getStructuringElement(
-                cv2.MORPH_RECT,
-                (self.cfg["actual_close_kernel"], self.cfg["actual_close_kernel"])
-            )
             closed = cv2.morphologyEx(edges_cleaned, cv2.MORPH_CLOSE, close_k)
             dilated = cv2.dilate(closed, close_k, iterations=1)
 
-            contours, _ = cv2.findContours(dilated, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            wet_mask = None
+            if self.detect_wet_glare:
+                wet_mask = self._build_wet_glare_mask(roi, gray_roi, roi_free_mask, close_k)
+                detection_mask = cv2.bitwise_or(dilated, wet_mask)
+            else:
+                detection_mask = dilated
+
+            contours, _ = cv2.findContours(detection_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             raw_boxes, confidences, candidates = [], [], []
 
             for cnt in contours:
@@ -581,7 +686,16 @@ class ContourHazardNode(Node):
                     cnt = cv2.convexHull(cnt)
 
                 area = cv2.contourArea(cnt)
-                if area < self.cfg["min_area"]:
+                bx, by, bw, bh = cv2.boundingRect(cnt)
+
+                is_wet = False
+                if wet_mask is not None and area > 0:
+                    wet_roi_crop = wet_mask[by:by + bh, bx:bx + bw]
+                    wet_pixels = cv2.countNonZero(wet_roi_crop)
+                    is_wet = (wet_pixels / max(1.0, area)) > 0.35
+
+                min_req_area = self.wet_min_area if is_wet else self.cfg["min_area"]
+                if area < min_req_area:
                     continue
 
                 _, (rw, rh), _ = cv2.minAreaRect(cnt)
@@ -592,7 +706,6 @@ class ContourHazardNode(Node):
                 if short_side < self.min_pixel_height or (long_side / short_side) > self.max_aspect_ratio:
                     continue
 
-                bx, by, bw, bh = cv2.boundingRect(cnt)
                 full_poly = cv2.approxPolyDP(cnt, epsilon=self.poly_epsilon, closed=True).reshape((-1, 2)).astype(np.float32)
                 contact_poly = self.extract_lower_contact_polyline(cnt, (bx, by, bw, bh))
 
@@ -602,11 +715,14 @@ class ContourHazardNode(Node):
                     "bbox": [int(bx), int(by), int(bw), int(bh)],
                     "polygon": full_poly,
                     "contact_poly": contact_poly,
+                    "hazard_type": "WET" if is_wet else "Edge",
                 })
 
             nms_candidates = []
             if len(raw_boxes) > 0:
-                indices = cv2.dnn.NMSBoxes(raw_boxes, confidences, float(self.cfg["min_area"]), 0.35)
+                indices = cv2.dnn.NMSBoxes(
+                    raw_boxes, confidences, float(min(self.cfg["min_area"], self.wet_min_area)), 0.35
+                )
                 if len(indices) > 0:
                     for idx in np.array(indices).flatten():
                         nms_candidates.append(candidates[idx])
@@ -620,35 +736,38 @@ class ContourHazardNode(Node):
                 contact_poly = track["contact_poly"].copy()
                 contact_poly[:, 1] += self.safe_horizon_y
 
-                valid_map_pts = []
-                valid_img_pts = []
-                for (u, v) in contact_poly:
-                    if v < self.scan_min_v:
+                is_wet = track.get("hazard_type") == "WET"
+
+                if is_wet:
+                    wet_map_pts, wet_img_pts = self._project_polygon_to_ground(full_poly)
+                    if len(wet_map_pts) == 0:
                         continue
-                    lat_x, fwd_z = self.pixel_to_metric_ground(u, v)
-                    if (lat_x is not None and fwd_z is not None and
-                            self.trap_min_dist <= fwd_z <= self.trap_max_dist and
-                            abs(lat_x) <= self.trap_half_width):
-                        valid_map_pts.append((fwd_z + self.cam_x, -lat_x + self.cam_y))
-                        valid_img_pts.append((int(round(u)), int(round(v))))
-
-                if len(valid_map_pts) == 0:
-                    continue
-
-                self.add_polyline_to_scan(ranges, valid_map_pts)
+                    wet_detected = True
+                    label_pts = wet_map_pts
+                    highlight_img_pts = wet_img_pts
+                else:
+                    valid_map_pts, valid_img_pts = self._project_polygon_to_ground(contact_poly)
+                    if len(valid_map_pts) == 0:
+                        continue
+                    self.add_polyline_to_scan(edge_ranges, valid_map_pts)
+                    label_pts = valid_map_pts
+                    highlight_img_pts = valid_img_pts
 
                 if draw_debug:
-                    cv2.polylines(frame, [np.int32(np.round(full_poly))], isClosed=True, color=(0, 0, 255), thickness=2)
-                    if len(valid_img_pts) >= 2:
-                        cv2.polylines(frame, [np.array(valid_img_pts, dtype=np.int32)], isClosed=False, color=(255, 255, 0), thickness=3)
-                    for pt in valid_img_pts:
+                    poly_color = (255, 165, 0) if is_wet else (0, 0, 255)
+                    label_prefix = f"Wet({int(self.wet_speed_limit_pct)}%)" if is_wet else "Edge"
+
+                    cv2.polylines(frame, [np.int32(np.round(full_poly))], isClosed=True, color=poly_color, thickness=2)
+                    if not is_wet and len(highlight_img_pts) >= 2:
+                        cv2.polylines(frame, [np.array(highlight_img_pts, dtype=np.int32)], isClosed=False, color=(255, 255, 0), thickness=3)
+                    for pt in highlight_img_pts:
                         cv2.circle(frame, pt, 3, (255, 0, 255), -1)
 
-                    closest_x, closest_y = min(valid_map_pts, key=lambda p: math.hypot(p[0], p[1]))
+                    closest_x, closest_y = min(label_pts, key=lambda p: math.hypot(p[0], p[1]))
                     top_v = int(np.min(full_poly[:, 1]))
                     left_u = int(np.min(full_poly[:, 0]))
                     cv2.putText(
-                        frame, f"Edge X:{closest_x:.2f}m Y:{closest_y:.2f}m",
+                        frame, f"{label_prefix} X:{closest_x:.2f}m Y:{closest_y:.2f}m",
                         (left_u, max(20, top_v - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 2
                     )
 
@@ -659,19 +778,9 @@ class ContourHazardNode(Node):
             cv2.addWeighted(overlay, 0.15, frame, 0.85, 0, frame)
             cv2.polylines(frame, [self.trapezoid_pts], isClosed=True, color=(0, 255, 0), thickness=2)
 
-        # Publish the LaserScan
-        scan = LaserScan()
-        scan.header.stamp = now
-        scan.header.frame_id = self.scan_frame
-        scan.angle_min = float(self.scan_amin)
-        scan.angle_max = float(self.scan_amin + (self.scan_n - 1) * self.scan_inc)
-        scan.angle_increment = float(self.scan_inc)
-        scan.time_increment = 0.0
-        scan.scan_time = 1.0 / self.process_rate_hz
-        scan.range_min = float(self.scan_rmin)
-        scan.range_max = float(self.scan_rmax)
-        scan.ranges = ranges
-        self.scan_pub.publish(scan)
+        # Publish Lethal Edge LaserScan and direct SpeedLimit
+        self.scan_pub.publish(self._build_scan_msg(edge_ranges, now))
+        self.publish_speed_limit(wet_detected, now)
 
         if publish_dbg_now:
             self.publish_debug_frame(frame, now)
