@@ -21,7 +21,7 @@ install(PROGRAMS
   # scripts/hazard_plus_yolo.py
   # scripts/hazplusyolo_debug.py
   scripts/contour_hazard_3.py
-  scripts/yolo_ncnn_hazard_node.py
+  scripts/yolo_hazard_node_3.py
   # scripts/mbnet_hazard_node.py
   DESTINATION lib/${PROJECT_NAME}
 )

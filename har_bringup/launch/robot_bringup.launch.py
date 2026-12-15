@@ -24,6 +24,7 @@ def generate_launch_description():
     nav2_params_file = LaunchConfiguration('nav2_params_file')
     slam_delay = LaunchConfiguration('slam_delay')
     nav2_delay = LaunchConfiguration('nav2_delay')
+    enable_yolo = LaunchConfiguration('enable_yolo')
 
     description_pkg = FindPackageShare('har_description')
     slam_pkg = FindPackageShare('har_slam')
@@ -88,6 +89,12 @@ def generate_launch_description():
         'nav2_delay',
         default_value='30.0',
         description='Seconds to wait before launching Nav2 (allows SLAM map & TF to initialize)'
+    )
+
+    declare_yolo_detect_cmd = DeclareLaunchArgument(
+        'enable_yolo',
+        default_value='true',
+        description='Enable or disable yolo inference , default true'
     )
     
     def LoggerFunc(txt,header_txt='CUSTOM_LOGGER'):
@@ -175,12 +182,13 @@ def generate_launch_description():
 
     contour_hazard_node = Node(package='har_perception', 
     executable='contour_hazard_3.py',
-    parameters=[{'detect_wet_glare':True}], 
+    parameters=[{'detect_wet_glare':False}], 
     output='screen')
 
     yolo_hazard_node = Node(package='har_perception', 
-    executable='yolo_ncnn_hazard_node.py',
-    output='screen')
+    executable='yolo_hazard_node_3.py',
+    output='screen',
+    condition=IfCondition(enable_yolo))
 
     # ----------------------------------------------------
     # 8. Hardware Nodes (har_hardware)
@@ -223,7 +231,7 @@ def generate_launch_description():
 
     hazard_delayed_action = TimerAction(
         period=20.0,
-        actions=[LoggerFunc('**********************'),LoggerFunc('Starting Hazard Detection...'),contour_hazard_node,yolo_hazard_node,LoggerFunc('**********************')]
+        actions=[LoggerFunc('**********************'),LoggerFunc('Starting Hazard Detection...'),contour_hazard_node,yolo_hazard_node,LoggerFunc('**********************')]#
     )
 
     lidar_delayed_action = TimerAction(
@@ -262,6 +270,7 @@ def generate_launch_description():
         declare_nav2_params_file_cmd,
         declare_slam_delay_cmd,
         declare_nav2_delay_cmd,
+        declare_yolo_detect_cmd,
         LogInfo(msg='\n**********************************\nStarting Robot Hardware...\n**********************************\n'),
         hardware_rsp_node,
         cam_delayed_action,
