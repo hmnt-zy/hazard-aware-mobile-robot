@@ -11,15 +11,12 @@ find_package(ament_cmake REQUIRED)
 # further dependencies manually.
 # find_package(<dependency> REQUIRED)
 
-install(DIRECTORY config launch
+install(DIRECTORY launch
   DESTINATION share/${PROJECT_NAME}
 )
 
 install(PROGRAMS
-  # scripts/cmd_vel_bridge.py
-  # scripts/serial_bridge.py
   scripts/camera_pub.py
-  # scripts/odom_pub.py
   scripts/robot_base_node.py
   DESTINATION lib/${PROJECT_NAME}
 )

@@ -3,11 +3,16 @@
 <package format="3">
   <name>har_description</name>
   <version>0.0.0</version>
-  <description>TODO: Package description</description>
+  <description>URDF/SDF models, meshes, and visualization launch files for the Hazard-Aware Mobile Robot.</description>
   <maintainer email="hemand.sunny@zohorobotics.com">Hemand Sunny</maintainer>
   <license>TODO: License declaration</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <exec_depend>joint_state_publisher_gui</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>robot_state_publisher</exec_depend>
 
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>

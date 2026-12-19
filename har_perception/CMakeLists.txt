@@ -11,18 +11,13 @@ find_package(ament_cmake REQUIRED)
 # further dependencies manually.
 # find_package(<dependency> REQUIRED)
 
-install(DIRECTORY config launch
+install(DIRECTORY config
   DESTINATION share/${PROJECT_NAME}
 )
 
 install(PROGRAMS
-  # scripts/hazard_scan_node.py
-  # scripts/hazard_yolo_optimized.py
-  # scripts/hazard_plus_yolo.py
-  # scripts/hazplusyolo_debug.py
   scripts/contour_hazard_3.py
   scripts/yolo_hazard_node_3.py
-  # scripts/mbnet_hazard_node.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
