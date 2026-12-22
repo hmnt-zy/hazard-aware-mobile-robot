@@ -1,0 +1,27 @@
+# Python dependencies for the Hazard-Aware Mobile Robot (HAR)
+# Versions pinned from the production virtualenv (prod_env) pip freeze.
+#
+# NOTE:
+# - Core ROS 2 packages (rclpy, cv_bridge, tf2_ros, sensor_msgs, nav2_msgs, etc.)
+#   must be installed via apt / rosdep, not pip.
+# - On Ubuntu 24.04 (ROS 2 Jazzy) / Ubuntu 22.04 (ROS 2 Humble), prefer apt packages
+#   for system Python dependencies (python3-numpy, python3-opencv, python3-serial,
+#   python3-yaml) to avoid conflicts with ROS 2 cv_bridge, and install onnxruntime
+#   via pip (on Ubuntu 24.04, pass --break-system-packages if not using a venv).
+# - Transitive dependencies (flatbuffers, protobuf, packaging, requests, tqdm,
+#   portalocker, urllib3, certifi, charset-normalizer, idna) are installed
+#   automatically by pip and do not need to be pinned directly.
+
+# Core numerical & vision processing (camera_pub.py, contour_hazard_3.py, yolo_hazard_node_3.py)
+numpy==1.26.4
+opencv-python==4.10.0.84
+
+# Camera calibration & config loading (contour_hazard_3.py, yolo_hazard_node_3.py)
+PyYAML==6.0.4
+
+# Motor controller serial communication (robot_base_node.py, serial_bridge.py)
+pyserial==3.5
+
+# YOLO26 ONNX CPU inference (yolo_hazard_node_3.py)
+onnxruntime==1.32.0
+

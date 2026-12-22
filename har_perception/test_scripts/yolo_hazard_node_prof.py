@@ -11,7 +11,8 @@ os.environ.setdefault("OPENCV_FOR_THREADS_NUM", "2")
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
-from sensor_msgs.msg import CameraInfo, LaserScan, Image
+from sensor_msgs.msg import CameraInfo, Image
+from nav2_msgs.msg import SpeedLimit
 from std_msgs.msg import String
 from cv_bridge import CvBridge
 from ament_index_python import get_package_share_directory
@@ -21,7 +22,6 @@ import numpy as np
 import onnxruntime as ort
 import yaml
 import json
-import math
 
 
 class YOLO26OnnxDetector:
@@ -153,11 +153,12 @@ class YoloHazardNode(Node):
         # Debug image
         self.declare_parameter('publish_debug_image', True)
         self.declare_parameter('debug_image_topic', '/hazard/yolo_debug_image')
-        self.declare_parameter('debug_scale', 0.5)
+        self.declare_parameter('debug_scale', 0.4)
+        self.declare_parameter('camera_optical_frame_id', 'camera_optical_frame')
 
         # Compute throttling
-        self.declare_parameter('process_rate_hz', 15.0)
-        self.declare_parameter('yolo_skip_frames', 2)
+        self.declare_parameter('process_rate_hz', 6.0)       # timer poll rate
+        self.declare_parameter('process_every_n_frames', 5)   # run on 1 of every N camera frames
         self.declare_parameter('num_threads', 2)
 
         # YOLO26 ONNX
@@ -165,30 +166,17 @@ class YoloHazardNode(Node):
         self.declare_parameter('yolo_conf_thresh', 0.40)
         self.declare_parameter('yolo_iou_thresh', 0.45)
 
-        # Detections topic (JSON in std_msgs/String, consumed by contour node for exclusion mask)
+        # Detections topic (JSON in std_msgs/String)
         self.declare_parameter('detections_topic', '/hazard/yolo_detections')
 
-        # Extrinsics & Frames
-        self.declare_parameter('camera_optical_frame_id', 'camera_optical_frame')
-        self.declare_parameter('camera_x_offset', 0.0)
-        self.declare_parameter('camera_y_offset', 0.0)
-        self.declare_parameter('camera_height', 0.17)
-        self.declare_parameter('camera_pitch_deg', 15.0)
-
-        # Detection Trapezoid
-        self.declare_parameter('trapezoid_min_dist', 0.15)
-        self.declare_parameter('trapezoid_max_dist', 1.1)
-        self.declare_parameter('trapezoid_width', 0.50)
-
-        # LaserScan output
-        self.declare_parameter('scan_topic', '/hazard/yolo_scan')
-        self.declare_parameter('scan_frame_id', 'base_footprint')
-        self.declare_parameter('scan_angle_min_deg', -45.0)
-        self.declare_parameter('scan_angle_max_deg', 45.0)
-        self.declare_parameter('scan_angle_increment_deg', 1.0)
-        self.declare_parameter('scan_range_min', 0.05)
-        self.declare_parameter('scan_range_max', 5.0)
-        self.declare_parameter('scan_min_v_ratio', 0.0)
+        # Dynamic obstacle SpeedLimit (COCO ids: 0=person, 15=cat, 16=dog)
+        self.declare_parameter('speed_limit_topic', '/speed_limit')
+        self.declare_parameter('speed_limit_frame_id', 'base_footprint')
+        self.declare_parameter('dynamic_class_ids', [0, 15, 16])
+        self.declare_parameter('dynamic_speed_limit_pct', 80.0)   # cap at 75% of max velocity
+        # Detection region: bottom-up fraction of image height (0.75 = lower 75% of the image)
+        self.declare_parameter('detect_roi_height_ratio', 0.75)
+        self.declare_parameter('dynamic_hold_sec', 1.0)           # hold slow-down after last sighting
 
         self.image_topic = self.get_parameter('image_topic').value
         self.camera_info_topic = self.get_parameter('camera_info_topic').value
@@ -199,9 +187,10 @@ class YoloHazardNode(Node):
         self.publish_debug = bool(self.get_parameter('publish_debug_image').value)
         self.debug_topic = self.get_parameter('debug_image_topic').value
         self.debug_scale = float(self.get_parameter('debug_scale').value)
+        self.optical_frame = self.get_parameter('camera_optical_frame_id').value
 
         self.process_rate_hz = max(1.0, float(self.get_parameter('process_rate_hz').value))
-        self.yolo_skip_frames = max(1, int(self.get_parameter('yolo_skip_frames').value))
+        self.process_every_n = max(1, int(self.get_parameter('process_every_n_frames').value))
         self.num_threads = max(1, int(self.get_parameter('num_threads').value))
         cv2.setNumThreads(self.num_threads)
 
@@ -210,25 +199,12 @@ class YoloHazardNode(Node):
         self.yolo_iou_thresh = float(self.get_parameter('yolo_iou_thresh').value)
         self.detections_topic = self.get_parameter('detections_topic').value
 
-        self.optical_frame = self.get_parameter('camera_optical_frame_id').value
-        self.cam_x = float(self.get_parameter('camera_x_offset').value)
-        self.cam_y = float(self.get_parameter('camera_y_offset').value)
-        self.cam_h = float(self.get_parameter('camera_height').value)
-        self.cam_pitch = float(self.get_parameter('camera_pitch_deg').value)
-
-        self.trap_min_dist = float(self.get_parameter('trapezoid_min_dist').value)
-        self.trap_max_dist = float(self.get_parameter('trapezoid_max_dist').value)
-        self.trap_width = float(self.get_parameter('trapezoid_width').value)
-        self.trap_half_width = self.trap_width / 2.0
-
-        self.scan_topic = self.get_parameter('scan_topic').value
-        self.scan_frame = self.get_parameter('scan_frame_id').value
-        self.scan_amin = math.radians(float(self.get_parameter('scan_angle_min_deg').value))
-        self.scan_amax = math.radians(float(self.get_parameter('scan_angle_max_deg').value))
-        self.scan_inc = math.radians(float(self.get_parameter('scan_angle_increment_deg').value))
-        self.scan_rmin = float(self.get_parameter('scan_range_min').value)
-        self.scan_rmax = float(self.get_parameter('scan_range_max').value)
-        self.scan_n = int(round((self.scan_amax - self.scan_amin) / self.scan_inc)) + 1
+        self.speed_limit_topic = self.get_parameter('speed_limit_topic').value
+        self.limit_frame = self.get_parameter('speed_limit_frame_id').value
+        self.dynamic_ids = set(int(v) for v in self.get_parameter('dynamic_class_ids').value)
+        self.dynamic_limit_pct = float(self.get_parameter('dynamic_speed_limit_pct').value)
+        self.roi_ratio = min(1.0, max(0.05, float(self.get_parameter('detect_roi_height_ratio').value)))
+        self.dynamic_hold_sec = float(self.get_parameter('dynamic_hold_sec').value)
 
         # YOLO model (fatal in this node: it has no purpose without it)
         self.yolo_detector = YOLO26OnnxDetector(
@@ -239,23 +215,27 @@ class YoloHazardNode(Node):
         )
         self.get_logger().info(
             f"Loaded & warmed up YOLO26 ONNX model from {self.yolo_model_path} "
-            f"(threads={self.num_threads}, skip={self.yolo_skip_frames})"
+            f"(input {self.yolo_detector.input_w}x{self.yolo_detector.input_h}, "
+            f"threads={self.num_threads}, every {self.process_every_n} frames)"
         )
 
-        # Publishers
-        self.scan_pub = self.create_publisher(LaserScan, self.scan_topic, qos_profile_sensor_data)
+        # Publishers (RELIABLE default QoS matches controller_server's SpeedLimit subscription)
         self.det_pub = self.create_publisher(String, self.detections_topic, 5)
+        self.speed_limit_pub = self.create_publisher(SpeedLimit, self.speed_limit_topic, 10)
         self.debug_pub = None
         if self.publish_debug:
             self.debug_pub = self.create_publisher(Image, self.debug_topic, qos_profile_sensor_data)
+
+        self._last_speed_limit = None
+        self._last_speed_pub_sec = 0.0
+        self._last_dynamic_seen_sec = -1e9
 
         self.bridge = CvBridge()
 
         self.latest_frame = None
         self._frame_seq = 0
         self._last_processed_seq = -1
-        self._yolo_tick = 0
-        self.cached_yolo_detections = []
+        self._img_count = 0
 
         self.image_sub = self.create_subscription(
             Image, self.image_topic, self.image_callback, qos_profile_sensor_data
@@ -264,7 +244,6 @@ class YoloHazardNode(Node):
         self.img_w, self.img_h, self.K, self.dist = self.load_calibration(self.calib_path)
 
         self._camera_info_initialized = False
-        self.trapezoid_pts = None
         self._init_projection_maps()
 
         if self.use_camera_info:
@@ -274,74 +253,17 @@ class YoloHazardNode(Node):
 
         self.timer = self.create_timer(1.0 / self.process_rate_hz, self.process_frame)
         self.get_logger().info(
-            f"YOLO26 Hazard Node Ready ({self.process_rate_hz} Hz)! "
-            f"Publishing {self.scan_topic}, {self.detections_topic}"
+            f"YOLO26 Hazard Node Ready! Publishing {self.detections_topic}, "
+            f"{self.speed_limit_topic} ({self.dynamic_limit_pct}% for classes {sorted(self.dynamic_ids)}, "
+            f"lower {self.roi_ratio:.0%} of image)"
         )
 
-    # ------------------------------------------------------------------ geometry
-    def metric_ground_to_pixel(self, lateral_x, forward_z):
-        fx, fy, cx, cy = self.K[0, 0], self.K[1, 1], self.K[0, 2], self.K[1, 2]
-        theta = math.radians(self.cam_pitch)
-
-        cam_z = forward_z * math.cos(theta) + self.cam_h * math.sin(theta)
-        cam_y = -forward_z * math.sin(theta) + self.cam_h * math.cos(theta)
-        cam_x = lateral_x
-
-        if cam_z <= 1e-3:
-            return None
-
-        u = int(round(fx * (cam_x / cam_z) + cx))
-        v = int(round(fy * (cam_y / cam_z) + cy))
-        return (u, v)
-
-    def pixel_to_metric_ground(self, u, v):
-        fx, fy, cx, cy = self.K[0, 0], self.K[1, 1], self.K[0, 2], self.K[1, 2]
-        theta = math.radians(self.cam_pitch)
-
-        xn = (u - cx) / fx
-        yn = (v - cy) / fy
-        denominator = yn * math.cos(theta) + math.sin(theta)
-        if denominator <= 0.01:
-            return None, None
-
-        t = self.cam_h / denominator
-        forward_z = t * math.cos(theta) - (t * yn) * math.sin(theta)
-        lateral_x = t * xn
-        return lateral_x, forward_z
-
-    def _compute_trapezoid_polygon(self):
-        _, bottom_fov_z = self.pixel_to_metric_ground(self.img_w / 2.0, self.img_h - 1)
-        effective_min_z = self.trap_min_dist
-        if bottom_fov_z is not None and effective_min_z < bottom_fov_z:
-            effective_min_z = bottom_fov_z
-
-        corners_metric = [
-            (-self.trap_half_width, effective_min_z),
-            (self.trap_half_width, effective_min_z),
-            (self.trap_half_width, self.trap_max_dist),
-            (-self.trap_half_width, self.trap_max_dist)
-        ]
-
-        pts = []
-        for lat_x, fwd_z in corners_metric:
-            px = self.metric_ground_to_pixel(lat_x, fwd_z)
-            if px is not None:
-                u = max(0, min(self.img_w - 1, px[0]))
-                v = max(0, min(self.img_h - 1, px[1]))
-                pts.append([u, v])
-
-        if len(pts) == 4:
-            return np.array(pts, dtype=np.int32)
-        return None
-
+    # ------------------------------------------------------------------ setup / io
     def _init_projection_maps(self):
-        self.scan_min_v = float(self.get_parameter('scan_min_v_ratio').value) * self.img_h
         self.map1, self.map2 = cv2.initUndistortRectifyMap(
             self.K, self.dist, None, self.K, (self.img_w, self.img_h), cv2.CV_32FC1
         )
-        self.trapezoid_pts = self._compute_trapezoid_polygon()
 
-    # ------------------------------------------------------------------ io
     def camera_info_callback(self, msg):
         if self._camera_info_initialized:
             return
@@ -365,49 +287,39 @@ class YoloHazardNode(Node):
         return w, h, K, dist
 
     def image_callback(self, msg):
+        # Keep only 1 of every N frames; the rest are dropped before any conversion work
+        self._img_count += 1
+        if (self._img_count - 1) % self.process_every_n != 0:
+            return
         try:
             self.latest_frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
             self._frame_seq += 1
         except Exception as e:
             self.get_logger().error(f'Failed to convert image from {self.image_topic}: {e}')
 
-    # ------------------------------------------------------------------ scan helpers
-    def add_segment_to_scan(self, ranges, p1, p2):
-        x1, y1 = p1
-        x2, y2 = p2
+    # ------------------------------------------------------------------ speed limit
+    def _dynamic_obstacle_present(self, detections):
+        return any(det["cls_id"] in self.dynamic_ids for det in detections)
 
-        a1 = math.atan2(y1, x1)
-        a2 = math.atan2(y2, x2)
-        a_lo, a_hi = min(a1, a2), max(a1, a2)
+    def publish_speed_limit(self, dynamic_detected, stamp):
+        now_sec = stamp.sec + stamp.nanosec * 1e-9
 
-        i_lo = int(math.ceil((a_lo - self.scan_amin) / self.scan_inc))
-        i_hi = int(math.floor((a_hi - self.scan_amin) / self.scan_inc))
+        if dynamic_detected:
+            self._last_dynamic_seen_sec = now_sec
 
-        if i_lo > i_hi:
-            mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
-            i = int(round((math.atan2(my, mx) - self.scan_amin) / self.scan_inc))
-            if 0 <= i < self.scan_n:
-                r = math.hypot(mx, my)
-                if self.scan_rmin <= r <= self.scan_rmax:
-                    if math.isnan(ranges[i]) or r < ranges[i]:
-                        ranges[i] = r
-            return
+        active = (now_sec - self._last_dynamic_seen_sec) <= self.dynamic_hold_sec
+        target_limit = self.dynamic_limit_pct if active else 0.0  # 0.0 = restore full speed in Nav2
 
-        dx = x2 - x1
-        dy = y2 - y1
-
-        for i in range(max(i_lo, 0), min(i_hi, self.scan_n - 1) + 1):
-            a = self.scan_amin + i * self.scan_inc
-            rx, ry = math.cos(a), math.sin(a)
-            denom = rx * dy - ry * dx
-            if abs(denom) < 1e-6:
-                r = min(math.hypot(x1, y1), math.hypot(x2, y2))
-            else:
-                r = (x1 * dy - y1 * dx) / denom
-
-            if self.scan_rmin <= r <= self.scan_rmax:
-                if math.isnan(ranges[i]) or r < ranges[i]:
-                    ranges[i] = r
+        # Publish immediately on state transition, plus a 1 Hz heartbeat
+        if target_limit != self._last_speed_limit or (now_sec - self._last_speed_pub_sec) >= 1.0:
+            msg = SpeedLimit()
+            msg.header.stamp = stamp
+            msg.header.frame_id = self.limit_frame
+            msg.percentage = True
+            msg.speed_limit = float(target_limit)
+            self.speed_limit_pub.publish(msg)
+            self._last_speed_limit = target_limit
+            self._last_speed_pub_sec = now_sec
 
     def publish_debug_frame(self, frame, stamp):
         if self.debug_scale != 1.0:
@@ -438,62 +350,17 @@ class YoloHazardNode(Node):
         draw_debug = self.enable_gui or publish_dbg_now
 
         frame = cv2.remap(raw_frame, self.map1, self.map2, interpolation=cv2.INTER_LINEAR)
-        ranges = [float('nan')] * self.scan_n
 
-        # Mark only rays inside the actual camera trapezoid as 'inf' (observed free space)
-        fov_half_angle = math.atan2(self.trap_half_width, self.trap_min_dist + self.cam_x)
-        for i in range(self.scan_n):
-            a = self.scan_amin + i * self.scan_inc
-            if abs(a) <= fov_half_angle:
-                ranges[i] = float('inf')
+        # Detect only in the bottom-up ROI (lower roi_ratio of the image)
+        roi_y0 = self.img_h - int(round(self.roi_ratio * self.img_h))
+        detections = self.yolo_detector.infer(frame[roi_y0:, :])
+        for d in detections:
+            d["box"][1] += roi_y0  # back to full-frame coordinates
 
-        # YOLO inference (cached between skipped frames)
-        if self._yolo_tick % self.yolo_skip_frames == 0:
-            self.cached_yolo_detections = self.yolo_detector.infer(frame)
-        self._yolo_tick += 1
+        # Dynamic obstacle (person/cat/dog) -> SpeedLimit
+        self.publish_speed_limit(self._dynamic_obstacle_present(detections), now)
 
-        for det in self.cached_yolo_detections:
-            yx, yy, yw, yh = det["box"]
-            conf = det["conf"]
-            cls_id = det["cls_id"]
-
-            # Project YOLO bottom floor-contact edge into LaserScan
-            contact_v = yy + yh
-            contact_u_mid = yx + (yw / 2.0)
-            if contact_v < self.scan_min_v:
-                continue
-
-            lat_mid, fwd_mid = self.pixel_to_metric_ground(contact_u_mid, contact_v)
-            if (lat_mid is not None and fwd_mid is not None and
-                    self.trap_min_dist <= fwd_mid <= self.trap_max_dist and
-                    abs(lat_mid) <= self.trap_half_width):
-
-                lat_l, fwd_l = self.pixel_to_metric_ground(yx, contact_v)
-                lat_r, fwd_r = self.pixel_to_metric_ground(yx + yw, contact_v)
-
-                if lat_l is not None and fwd_l is not None and lat_r is not None and fwd_r is not None:
-                    lat_l = max(-self.trap_half_width, min(self.trap_half_width, lat_l))
-                    lat_r = max(-self.trap_half_width, min(self.trap_half_width, lat_r))
-                    p1_map = (fwd_l + self.cam_x, -lat_l + self.cam_y)
-                    p2_map = (fwd_r + self.cam_x, -lat_r + self.cam_y)
-                else:
-                    metric_w = max(0.08, (yw * fwd_mid) / self.K[0, 0])
-                    map_x, map_y = fwd_mid + self.cam_x, -lat_mid + self.cam_y
-                    p1_map = (map_x, map_y - metric_w / 2.0)
-                    p2_map = (map_x, map_y + metric_w / 2.0)
-
-                self.add_segment_to_scan(ranges, p1_map, p2_map)
-
-                if draw_debug:
-                    map_x, map_y = fwd_mid + self.cam_x, -lat_mid + self.cam_y
-                    cv2.rectangle(frame, (yx, yy), (yx + yw, yy + yh), (255, 140, 0), 2)
-                    cv2.line(frame, (yx, contact_v), (yx + yw, contact_v), (0, 255, 255), 3)
-                    cv2.putText(
-                        frame, f"YOLO[{cls_id}] {conf:.2f} X:{map_x:.2f}m Y:{map_y:.2f}m",
-                        (yx, max(20, yy - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 180, 0), 2
-                    )
-
-        # Publish detections (undistorted-frame pixel boxes) for the contour node's exclusion mask
+        # Publish detections (undistorted-frame pixel boxes)
         det_msg = String()
         det_msg.data = json.dumps({
             "stamp": {"sec": int(now.sec), "nanosec": int(now.nanosec)},
@@ -501,31 +368,25 @@ class YoloHazardNode(Node):
             "img_h": self.img_h,
             "detections": [
                 {"box": [int(v) for v in d["box"]], "conf": float(d["conf"]), "cls_id": int(d["cls_id"])}
-                for d in self.cached_yolo_detections
+                for d in detections
             ],
         })
         self.det_pub.publish(det_msg)
 
-        # Trapezoid overlay
-        if draw_debug and self.trapezoid_pts is not None:
-            overlay = frame.copy()
-            cv2.fillPoly(overlay, [self.trapezoid_pts], (0, 255, 0))
-            cv2.addWeighted(overlay, 0.15, frame, 0.85, 0, frame)
-            cv2.polylines(frame, [self.trapezoid_pts], isClosed=True, color=(0, 255, 0), thickness=2)
-
-        # Publish the LaserScan
-        scan = LaserScan()
-        scan.header.stamp = now
-        scan.header.frame_id = self.scan_frame
-        scan.angle_min = float(self.scan_amin)
-        scan.angle_max = float(self.scan_amin + (self.scan_n - 1) * self.scan_inc)
-        scan.angle_increment = float(self.scan_inc)
-        scan.time_increment = 0.0
-        scan.scan_time = 1.0 / self.process_rate_hz
-        scan.range_min = float(self.scan_rmin)
-        scan.range_max = float(self.scan_rmax)
-        scan.ranges = ranges
-        self.scan_pub.publish(scan)
+        if draw_debug:
+            cv2.line(frame, (0, roi_y0), (self.img_w - 1, roi_y0), (0, 255, 0), 1)
+            for det in detections:
+                yx, yy, yw, yh = det["box"]
+                is_dyn = det["cls_id"] in self.dynamic_ids
+                color = (0, 0, 255) if is_dyn else (255, 140, 0)
+                cv2.rectangle(frame, (yx, yy), (yx + yw, yy + yh), color, 2)
+                label = f"YOLO[{det['cls_id']}] {det['conf']:.2f}"
+                if is_dyn:
+                    label += f" DYN {int(self.dynamic_limit_pct)}%"
+                cv2.putText(
+                    frame, label, (yx, max(20, yy - 8)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 2
+                )
 
         if publish_dbg_now:
             self.publish_debug_frame(frame, now)

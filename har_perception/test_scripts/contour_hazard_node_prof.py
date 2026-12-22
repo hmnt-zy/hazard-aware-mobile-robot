@@ -2,137 +2,26 @@
 
 import os
 
-# Enforce thread caps before importing numpy, cv2, or onnxruntime
-os.environ.setdefault("OMP_NUM_THREADS", "2")
-os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
-os.environ.setdefault("MKL_NUM_THREADS", "2")
-os.environ.setdefault("OPENCV_FOR_THREADS_NUM", "2")
+# Enforce thread caps before importing numpy or cv2
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENCV_FOR_THREADS_NUM", "1")
 
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy, qos_profile_sensor_data
+from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, LaserScan, Image
-from tf2_ros import TransformBroadcaster
+from nav2_msgs.msg import SpeedLimit
+from std_msgs.msg import String
 from cv_bridge import CvBridge
 from ament_index_python import get_package_share_directory
 
 import cv2
 import numpy as np
-import onnxruntime as ort
 import yaml
 import json
 import math
-
-
-class YOLO26OnnxDetector:
-    """ONNX Runtime wrapper for YOLO26n supporting both end-to-end (N, 6) and raw (4+C, N) heads."""
-    def __init__(self, model_path, conf_thresh=0.40, iou_thresh=0.45, num_threads=2):
-        if not os.path.exists(model_path):
-            raise FileNotFoundError(f"YOLO ONNX model not found at '{model_path}'")
-
-        cv2.setNumThreads(num_threads)
-
-        sess_opts = ort.SessionOptions()
-        sess_opts.intra_op_num_threads = num_threads
-        sess_opts.inter_op_num_threads = 1
-        sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-        sess_opts.enable_cpu_mem_arena = False
-        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-
-        self.session = ort.InferenceSession(
-            model_path, sess_options=sess_opts, providers=['CPUExecutionProvider']
-        )
-        inp = self.session.get_inputs()[0]
-        self.input_name = inp.name
-        shape = inp.shape  # [batch, 3, H, W]
-        self.input_h = int(shape[2]) if isinstance(shape[2], int) else 640
-        self.input_w = int(shape[3]) if isinstance(shape[3], int) else 640
-
-        self.conf_thresh = conf_thresh
-        self.iou_thresh = iou_thresh
-
-        # Warmup pass at startup so allocation/JIT finishes before USB camera stream begins
-        dummy = np.zeros((1, 3, self.input_h, self.input_w), dtype=np.float32)
-        self.session.run(None, {self.input_name: dummy})
-
-    def _letterbox(self, img):
-        h, w = img.shape[:2]
-        scale = min(self.input_w / w, self.input_h / h)
-        nw, nh = int(round(w * scale)), int(round(h * scale))
-        resized = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_LINEAR)
-
-        canvas = np.full((self.input_h, self.input_w, 3), 114, dtype=np.uint8)
-        pad_x = (self.input_w - nw) // 2
-        pad_y = (self.input_h - nh) // 2
-        canvas[pad_y:pad_y + nh, pad_x:pad_x + nw] = resized
-        return canvas, scale, pad_x, pad_y
-
-    def infer(self, bgr_img):
-        orig_h, orig_w = bgr_img.shape[:2]
-        lb_img, scale, pad_x, pad_y = self._letterbox(bgr_img)
-
-        rgb = cv2.cvtColor(lb_img, cv2.COLOR_BGR2RGB)
-        blob = np.transpose(rgb.astype(np.float32) / 255.0, (2, 0, 1))[None, ...]
-
-        outputs = self.session.run(None, {self.input_name: blob})[0]
-        preds = np.squeeze(outputs, axis=0) if outputs.ndim == 3 else outputs
-
-        detections = []
-
-        # Case A: End-to-end NMS-free YOLO26 output -> (N, 6): [x1, y1, x2, y2, conf, cls_id]
-        if preds.ndim == 2 and preds.shape[1] == 6:
-            for row in preds:
-                conf = float(row[4])
-                if conf < self.conf_thresh:
-                    continue
-                x1 = max(0.0, min(orig_w - 1.0, (row[0] - pad_x) / scale))
-                y1 = max(0.0, min(orig_h - 1.0, (row[1] - pad_y) / scale))
-                x2 = max(0.0, min(orig_w - 1.0, (row[2] - pad_x) / scale))
-                y2 = max(0.0, min(orig_h - 1.0, (row[3] - pad_y) / scale))
-                if x2 > x1 and y2 > y1:
-                    detections.append({
-                        "box": [int(round(x1)), int(round(y1)), int(round(x2 - x1)), int(round(y2 - y1))],
-                        "conf": conf,
-                        "cls_id": int(row[5]),
-                    })
-            return detections
-
-        # Case B: Standard raw head -> (4 + num_classes, num_boxes)
-        if preds.shape[0] < preds.shape[1]:
-            preds = preds.T  # -> (num_boxes, 4 + num_classes)
-
-        boxes_xywh, scores, class_ids = [], [], []
-        for row in preds:
-            cls_scores = row[4:]
-            cls_id = int(np.argmax(cls_scores))
-            conf = float(cls_scores[cls_id])
-            if conf < self.conf_thresh:
-                continue
-
-            cx, cy, bw, bh = row[0], row[1], row[2], row[3]
-            x1 = max(0.0, min(orig_w - 1.0, ((cx - bw / 2.0) - pad_x) / scale))
-            y1 = max(0.0, min(orig_h - 1.0, ((cy - bh / 2.0) - pad_y) / scale))
-            x2 = max(0.0, min(orig_w - 1.0, ((cx + bw / 2.0) - pad_x) / scale))
-            y2 = max(0.0, min(orig_h - 1.0, ((cy + bh / 2.0) - pad_y) / scale))
-
-            w_box = int(round(x2 - x1))
-            h_box = int(round(y2 - y1))
-            if w_box > 0 and h_box > 0:
-                boxes_xywh.append([int(round(x1)), int(round(y1)), w_box, h_box])
-                scores.append(conf)
-                class_ids.append(cls_id)
-
-        if boxes_xywh:
-            indices = cv2.dnn.NMSBoxes(boxes_xywh, scores, self.conf_thresh, self.iou_thresh)
-            if len(indices) > 0:
-                for idx in np.array(indices).flatten():
-                    detections.append({
-                        "box": boxes_xywh[idx],
-                        "conf": scores[idx],
-                        "cls_id": class_ids[idx],
-                    })
-
-        return detections
 
 
 class TemporalContourFilter:
@@ -176,6 +65,7 @@ class TemporalContourFilter:
                 ]
                 track["polygon"] = det["polygon"]
                 track["contact_poly"] = det["contact_poly"]
+                track["hazard_type"] = det["hazard_type"]
                 track["hits"] = min(track["hits"] + 1, 15)
                 track["misses"] = 0
                 matched.add(best_idx)
@@ -191,6 +81,7 @@ class TemporalContourFilter:
                     "bbox": [float(v) for v in det["bbox"]],
                     "polygon": det["polygon"],
                     "contact_poly": det["contact_poly"],
+                    "hazard_type": det["hazard_type"],
                     "hits": 1,
                     "misses": 0,
                 })
@@ -199,15 +90,13 @@ class TemporalContourFilter:
         return [t for t in self.tracks if t["hits"] >= self.min_hits and t["misses"] == 0]
 
 
-class HazardLaserScanNode(Node):
+class ContourHazardNode(Node):
     def __init__(self):
-        super().__init__('hazard_laserscan_node')
+        super().__init__('contour_hazard_node')
 
         pkg_share_dir = get_package_share_directory('har_perception')
-
         calib_file_dir = os.path.join(pkg_share_dir, 'config', 'calibration-data.yaml')
-        config_file_dir = os.path.join(pkg_share_dir, 'config', 'hazard_vision_config.json')
-        yolo_model_dir = os.path.join(pkg_share_dir, 'config', 'yolo26n.onnx')
+        config_file_dir = os.path.join(pkg_share_dir, 'config', 'new_config.json')
 
         # --- Parameters ---
         self.declare_parameter('image_topic', '/camera/image_raw')
@@ -226,25 +115,35 @@ class HazardLaserScanNode(Node):
         self.declare_parameter('use_color_edges', False)
         self.declare_parameter('enable_gui', False)
 
-        # Compute & Rate Throttling Parameters (Power-Safe Defaults for Pi 5)
+        # Wet / Glare Direct SpeedLimit Publishing
+        self.declare_parameter('detect_wet_glare', True)
+        self.declare_parameter('speed_limit_topic', '/speed_limit')
+        self.declare_parameter('wet_speed_limit_pct', 50.0)   # 50.0 = cap speed at 50% of max
+        self.declare_parameter('wet_max_saturation', 45)
+        self.declare_parameter('wet_min_area', 900)
+        self.declare_parameter('wet_use_adaptive_contrast', False)
+        self.declare_parameter('wet_contrast_delta', 35)
+
+        # Debug image
+        self.declare_parameter('publish_debug_image', True)
+        self.declare_parameter('debug_image_topic', '/hazard/contour_debug_image')
+        self.declare_parameter('debug_scale', 0.4)
+
+        # Compute throttling
         self.declare_parameter('process_rate_hz', 15.0)
-        self.declare_parameter('yolo_skip_frames', 2)
-        self.declare_parameter('num_threads', 2)
+        self.declare_parameter('num_threads', 1)
 
-        # YOLO26 ONNX Parameters
-        self.declare_parameter('enable_yolo', False)
-        self.declare_parameter('yolo_model_path', yolo_model_dir)
-        self.declare_parameter('yolo_conf_thresh', 0.40)
-        self.declare_parameter('yolo_iou_thresh', 0.45)
+        # Optional YOLO exclusion (subscribes to yolo_hazard_node detections)
+        self.declare_parameter('use_yolo_exclusion', False)
+        self.declare_parameter('yolo_detections_topic', '/hazard/yolo_detections')
         self.declare_parameter('yolo_mask_pad_px', 10)
+        self.declare_parameter('yolo_max_age_sec', 0.5)
 
-        # Contour Approximation Parameters
+        # Contour Approximation
         self.declare_parameter('poly_epsilon_px', 3.0)
         self.declare_parameter('use_convex_hull', False)
 
         # Extrinsics & Frames
-        self.declare_parameter('base_frame_id', 'base_link')
-        self.declare_parameter('camera_frame_id', 'camera_link')
         self.declare_parameter('camera_optical_frame_id', 'camera_optical_frame')
         self.declare_parameter('camera_x_offset', 0.0)
         self.declare_parameter('camera_y_offset', 0.0)
@@ -253,15 +152,15 @@ class HazardLaserScanNode(Node):
 
         # Detection Trapezoid
         self.declare_parameter('trapezoid_min_dist', 0.15)
-        self.declare_parameter('trapezoid_max_dist', 1.1)
-        self.declare_parameter('trapezoid_width', 0.50)
+        self.declare_parameter('trapezoid_max_dist', 0.45)
+        self.declare_parameter('trapezoid_width', 0.45)
 
         # Floor Transition Filters
         self.declare_parameter('max_aspect_ratio', 10.0)
         self.declare_parameter('min_pixel_height', 10)
 
-        # LaserScan output
-        self.declare_parameter('scan_topic', '/hazard/scan')
+        # LaserScan output (solid edges)
+        self.declare_parameter('scan_topic', '/hazard/contour_scan')
         self.declare_parameter('scan_frame_id', 'base_footprint')
         self.declare_parameter('scan_angle_min_deg', -45.0)
         self.declare_parameter('scan_angle_max_deg', 45.0)
@@ -279,22 +178,30 @@ class HazardLaserScanNode(Node):
         self.use_color_edges = bool(self.get_parameter('use_color_edges').value)
         self.enable_gui = bool(self.get_parameter('enable_gui').value)
 
+        self.detect_wet_glare = bool(self.get_parameter('detect_wet_glare').value)
+        self.speed_limit_topic = self.get_parameter('speed_limit_topic').value
+        self.wet_speed_limit_pct = float(self.get_parameter('wet_speed_limit_pct').value)
+        self.wet_max_saturation = int(self.get_parameter('wet_max_saturation').value)
+        self.wet_min_area = int(self.get_parameter('wet_min_area').value)
+        self.wet_use_adaptive = bool(self.get_parameter('wet_use_adaptive_contrast').value)
+        self.wet_contrast_delta = int(self.get_parameter('wet_contrast_delta').value)
+
+        self.publish_debug = bool(self.get_parameter('publish_debug_image').value)
+        self.debug_topic = self.get_parameter('debug_image_topic').value
+        self.debug_scale = float(self.get_parameter('debug_scale').value)
+
         self.process_rate_hz = max(1.0, float(self.get_parameter('process_rate_hz').value))
-        self.yolo_skip_frames = max(1, int(self.get_parameter('yolo_skip_frames').value))
         self.num_threads = max(1, int(self.get_parameter('num_threads').value))
         cv2.setNumThreads(self.num_threads)
 
-        self.enable_yolo = bool(self.get_parameter('enable_yolo').value)
-        self.yolo_model_path = self.get_parameter('yolo_model_path').value
-        self.yolo_conf_thresh = float(self.get_parameter('yolo_conf_thresh').value)
-        self.yolo_iou_thresh = float(self.get_parameter('yolo_iou_thresh').value)
+        self.use_yolo_exclusion = bool(self.get_parameter('use_yolo_exclusion').value)
+        self.yolo_detections_topic = self.get_parameter('yolo_detections_topic').value
         self.yolo_mask_pad = int(self.get_parameter('yolo_mask_pad_px').value)
+        self.yolo_max_age = float(self.get_parameter('yolo_max_age_sec').value)
 
         self.poly_epsilon = float(self.get_parameter('poly_epsilon_px').value)
         self.use_convex_hull = bool(self.get_parameter('use_convex_hull').value)
 
-        self.base_frame = self.get_parameter('base_frame_id').value
-        self.camera_frame = self.get_parameter('camera_frame_id').value
         self.optical_frame = self.get_parameter('camera_optical_frame_id').value
         self.cam_x = float(self.get_parameter('camera_x_offset').value)
         self.cam_y = float(self.get_parameter('camera_y_offset').value)
@@ -318,41 +225,38 @@ class HazardLaserScanNode(Node):
         self.scan_rmax = float(self.get_parameter('scan_range_max').value)
         self.scan_n = int(round((self.scan_amax - self.scan_amin) / self.scan_inc)) + 1
 
-        self.yolo_detector = None
-        if self.enable_yolo:
-            try:
-                self.yolo_detector = YOLO26OnnxDetector(
-                    self.yolo_model_path,
-                    conf_thresh=self.yolo_conf_thresh,
-                    iou_thresh=self.yolo_iou_thresh,
-                    num_threads=self.num_threads
-                )
-                self.get_logger().info(
-                    f"Loaded & warmed up YOLO26 ONNX model from {self.yolo_model_path} "
-                    f"(threads={self.num_threads}, skip={self.yolo_skip_frames})"
-                )
-            except Exception as e:
-                self.get_logger().error(f"Failed to load YOLO26 ONNX model: {e}. Falling back to contour-only mode.")
-                self.yolo_detector = None
-
+        # Publishers (RELIABLE default QoS matches controller_server's SpeedLimit subscription)
         self.scan_pub = self.create_publisher(LaserScan, self.scan_topic, qos_profile_sensor_data)
-        self.tf_broadcaster = TransformBroadcaster(self)
+        self.speed_limit_pub = None
+        if self.detect_wet_glare:
+            self.speed_limit_pub = self.create_publisher(SpeedLimit, self.speed_limit_topic, 10)
+
+        self._last_speed_limit = None
+        self._last_speed_pub_sec = 0.0
+
+        self.debug_pub = None
+        if self.publish_debug:
+            self.debug_pub = self.create_publisher(Image, self.debug_topic, qos_profile_sensor_data)
+
         self.bridge = CvBridge()
 
         self.latest_frame = None
         self._frame_seq = 0
         self._last_processed_seq = -1
-        self._yolo_tick = 0
-        self.cached_yolo_detections = []
+
+        # Latest YOLO detections (for exclusion mask)
+        self._yolo_boxes = []
+        self._yolo_rx_time = None
 
         self.image_sub = self.create_subscription(
-            Image,
-            self.image_topic,
-            self.image_callback,
-            qos_profile_sensor_data
+            Image, self.image_topic, self.image_callback, qos_profile_sensor_data
         )
+        if self.use_yolo_exclusion:
+            self.yolo_sub = self.create_subscription(
+                String, self.yolo_detections_topic, self.yolo_callback, 5
+            )
 
-        self.img_w, self.img_h, self.K, self.dist, self.camera_info_template = self.load_calibration(self.calib_path)
+        self.img_w, self.img_h, self.K, self.dist = self.load_calibration(self.calib_path)
         self.cfg = self.load_hazard_config(self.config_path)
         if self.override_vision_config:
             k_blur = int(self.get_parameter('blur_kernel').value)
@@ -373,19 +277,19 @@ class HazardLaserScanNode(Node):
 
         if self.use_camera_info:
             self.camera_info_sub = self.create_subscription(
-                CameraInfo,
-                self.camera_info_topic,
-                self.camera_info_callback,
-                qos_profile_sensor_data
+                CameraInfo, self.camera_info_topic, self.camera_info_callback, qos_profile_sensor_data
             )
 
-        self.tracker = TemporalContourFilter(alpha=0.65, min_hits=2, max_misses=3)
+        self.tracker = TemporalContourFilter(alpha=0.65, min_hits=3, max_misses=2)
 
         self.timer = self.create_timer(1.0 / self.process_rate_hz, self.process_frame)
         self.get_logger().info(
-            f"Hybrid YOLO26 + Contour LaserScan Node Ready ({self.process_rate_hz} Hz)! Publishing {self.scan_topic}"
+            f"Contour Hazard Node Ready ({self.process_rate_hz} Hz)! "
+            f"Edges -> {self.scan_topic} | Wet SpeedLimit -> "
+            f"{f'{self.speed_limit_topic} ({self.wet_speed_limit_pct}% cap)' if self.detect_wet_glare else 'disabled'}"
         )
 
+    # ------------------------------------------------------------------ geometry
     def metric_ground_to_pixel(self, lateral_x, forward_z):
         fx, fy, cx, cy = self.K[0, 0], self.K[1, 1], self.K[0, 2], self.K[1, 2]
         theta = math.radians(self.cam_pitch)
@@ -400,6 +304,21 @@ class HazardLaserScanNode(Node):
         u = int(round(fx * (cam_x / cam_z) + cx))
         v = int(round(fy * (cam_y / cam_z) + cy))
         return (u, v)
+
+    def pixel_to_metric_ground(self, u, v):
+        fx, fy, cx, cy = self.K[0, 0], self.K[1, 1], self.K[0, 2], self.K[1, 2]
+        theta = math.radians(self.cam_pitch)
+
+        xn = (u - cx) / fx
+        yn = (v - cy) / fy
+        denominator = yn * math.cos(theta) + math.sin(theta)
+        if denominator <= 0.01:
+            return None, None
+
+        t = self.cam_h / denominator
+        forward_z = t * math.cos(theta) - (t * yn) * math.sin(theta)
+        lateral_x = t * xn
+        return lateral_x, forward_z
 
     def _compute_trapezoid_polygon(self):
         _, bottom_fov_z = self.pixel_to_metric_ground(self.img_w / 2.0, self.img_h - 1)
@@ -451,6 +370,7 @@ class HazardLaserScanNode(Node):
         combined_mask = cv2.bitwise_and(self.valid_lens_mask, trapezoid_mask)
         self.roi_valid_mask = combined_mask[self.safe_horizon_y:self.img_h, 0:self.img_w]
 
+    # ------------------------------------------------------------------ io
     def camera_info_callback(self, msg):
         if self._camera_info_initialized:
             return
@@ -459,7 +379,6 @@ class HazardLaserScanNode(Node):
             self.img_h = int(msg.height)
             self.K = np.array(msg.k, dtype=np.float64).reshape((3, 3))
             self.dist = np.array(msg.d if len(msg.d) > 0 else [0.0] * 5, dtype=np.float64)
-            self.camera_info_template = msg
             self._init_projection_maps()
             self._camera_info_initialized = True
 
@@ -472,19 +391,7 @@ class HazardLaserScanNode(Node):
         w, h = int(calib["image_width"]), int(calib["image_height"])
         K = np.array(calib["camera_matrix"]["data"], dtype=np.float64).reshape((3, 3))
         dist = np.array(calib["distortion_coefficients"]["data"], dtype=np.float64)
-
-        ci = CameraInfo()
-        ci.width, ci.height = w, h
-        ci.distortion_model = calib.get("distortion_model", "plumb_bob")
-        ci.d = [float(x) for x in dist.flatten()]
-        ci.k = [float(x) for x in K.flatten()]
-        ci.r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
-
-        P = np.zeros((3, 4), dtype=np.float64)
-        P[0:3, 0:3] = K
-        ci.p = [float(x) for x in P.flatten()]
-
-        return w, h, K, dist, ci
+        return w, h, K, dist
 
     def load_hazard_config(self, json_path):
         cfg = {
@@ -508,27 +415,112 @@ class HazardLaserScanNode(Node):
                 pass
         return cfg
 
-    def pixel_to_metric_ground(self, u, v):
-        fx, fy, cx, cy = self.K[0, 0], self.K[1, 1], self.K[0, 2], self.K[1, 2]
-        theta = math.radians(self.cam_pitch)
-
-        xn = (u - cx) / fx
-        yn = (v - cy) / fy
-        denominator = yn * math.cos(theta) + math.sin(theta)
-        if denominator <= 0.01:
-            return None, None
-
-        t = self.cam_h / denominator
-        forward_z = t * math.cos(theta) - (t * yn) * math.sin(theta)
-        lateral_x = t * xn
-        return lateral_x, forward_z
-
     def image_callback(self, msg):
         try:
-            self.latest_frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
+            self.latest_frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding='passthrough')
             self._frame_seq += 1
         except Exception as e:
             self.get_logger().error(f'Failed to convert image from {self.image_topic}: {e}')
+
+    def yolo_callback(self, msg):
+        try:
+            data = json.loads(msg.data)
+            self._yolo_boxes = [d["box"] for d in data.get("detections", [])]
+            self._yolo_rx_time = self.get_clock().now()
+        except Exception as e:
+            self.get_logger().warn(f'Bad YOLO detections message: {e}')
+
+    def _build_yolo_exclusion_mask(self):
+        mask = np.full((self.img_h, self.img_w), 255, dtype=np.uint8)
+        if not self.use_yolo_exclusion or self._yolo_rx_time is None:
+            return mask
+        age = (self.get_clock().now() - self._yolo_rx_time).nanoseconds * 1e-9
+        if age > self.yolo_max_age:
+            return mask
+
+        pad = self.yolo_mask_pad
+        for yx, yy, yw, yh in self._yolo_boxes:
+            x1 = max(0, yx - pad)
+            y1 = max(0, yy - pad)
+            x2 = min(self.img_w, yx + yw + pad)
+            y2 = min(self.img_h, yy + yh + pad)
+            mask[y1:y2, x1:x2] = 0
+        return mask
+
+    # ------------------------------------------------------------------ wet glare & speed limit helpers
+    def _build_wet_glare_mask(self, roi, gray_roi, roi_free_mask, close_k):
+        hsv_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        sat_mask = hsv_roi[:, :, 1] <= self.wet_max_saturation
+
+        if self.wet_use_adaptive:
+            local_bg = cv2.GaussianBlur(gray_roi, (51, 51), 0)
+            bright_mask = cv2.subtract(gray_roi, local_bg) >= self.wet_contrast_delta
+        else:
+            bright_mask = hsv_roi[:, :, 2] >= self.cfg["glare_cutoff"]
+
+        wet_mask = np.where(sat_mask & bright_mask, 255, 0).astype(np.uint8)
+        wet_mask = cv2.bitwise_and(wet_mask, roi_free_mask)
+
+        wet_open_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        wet_mask = cv2.morphologyEx(wet_mask, cv2.MORPH_OPEN, wet_open_k)
+        wet_mask = cv2.morphologyEx(wet_mask, cv2.MORPH_CLOSE, close_k)
+        return wet_mask
+
+    def _project_polygon_to_ground(self, poly_uv):
+        map_pts = []
+        img_pts = []
+        for (u, v) in poly_uv:
+            if v < self.scan_min_v:
+                continue
+            lat_x, fwd_z = self.pixel_to_metric_ground(u, v)
+            if (lat_x is not None and fwd_z is not None and
+                    self.trap_min_dist <= fwd_z <= self.trap_max_dist and
+                    abs(lat_x) <= self.trap_half_width):
+                map_pts.append((fwd_z + self.cam_x, -lat_x + self.cam_y))
+                img_pts.append((int(round(u)), int(round(v))))
+        return map_pts, img_pts
+
+    def publish_speed_limit(self, wet_detected, stamp):
+        if self.speed_limit_pub is None:
+            return
+
+        target_limit = float(self.wet_speed_limit_pct) if wet_detected else 0.0
+        now_sec = stamp.sec + stamp.nanosec * 1e-9
+
+        # Publish immediately on state transition, plus a 1 Hz heartbeat
+        if target_limit != self._last_speed_limit or (now_sec - self._last_speed_pub_sec) >= 1.0:
+            msg = SpeedLimit()
+            msg.header.stamp = stamp
+            msg.header.frame_id = self.scan_frame
+            msg.percentage = True
+            msg.speed_limit = target_limit
+            self.speed_limit_pub.publish(msg)
+            self._last_speed_limit = target_limit
+            self._last_speed_pub_sec = now_sec
+
+    # ------------------------------------------------------------------ scan helpers
+    def _init_empty_ranges(self):
+        ranges = [float('nan')] * self.scan_n
+        fov_half_angle = math.atan2(self.trap_half_width, self.trap_min_dist + self.cam_x)
+        for i in range(self.scan_n):
+            a = self.scan_amin + i * self.scan_inc
+            if abs(a) <= fov_half_angle:
+                ranges[i] = float('inf')
+        return ranges
+
+    def _build_scan_msg(self, ranges, stamp):
+        scan = LaserScan()
+        scan.header.stamp = stamp
+        scan.header.frame_id = self.scan_frame
+        scan.angle_min = float(self.scan_amin)
+        scan.angle_max = float(self.scan_amin + (self.scan_n - 1) * self.scan_inc)
+        scan.angle_increment = float(self.scan_inc)
+        scan.time_increment = 0.0
+        scan.scan_time = 1.0 / self.process_rate_hz
+        scan.range_min = float(self.scan_rmin)
+        scan.range_max = float(self.scan_rmax)
+        scan.ranges = ranges
+        return scan
 
     def extract_lower_contact_polyline(self, cnt, bbox):
         bx, by, bw, bh = bbox
@@ -605,6 +597,18 @@ class HazardLaserScanNode(Node):
         for idx in range(len(map_pts) - 1):
             self.add_segment_to_scan(ranges, map_pts[idx], map_pts[idx + 1])
 
+    def publish_debug_frame(self, frame, stamp):
+        if self.debug_scale != 1.0:
+            frame = cv2.resize(
+                frame, None, fx=self.debug_scale, fy=self.debug_scale,
+                interpolation=cv2.INTER_AREA
+            )
+        msg = self.bridge.cv2_to_imgmsg(frame, encoding='passthrough')
+        msg.header.stamp = stamp
+        msg.header.frame_id = self.optical_frame
+        self.debug_pub.publish(msg)
+
+    # ------------------------------------------------------------------ main loop
     def process_frame(self):
         if self.latest_frame is None or self._frame_seq == self._last_processed_seq:
             return
@@ -615,84 +619,26 @@ class HazardLaserScanNode(Node):
             raw_frame = cv2.resize(raw_frame, (self.img_w, self.img_h))
 
         now = self.get_clock().now().to_msg()
-        self.camera_info_template.header.stamp = now
-        self.camera_info_template.header.frame_id = self.optical_frame
+
+        publish_dbg_now = (
+            self.debug_pub is not None and self.debug_pub.get_subscription_count() > 0
+        )
+        draw_debug = self.enable_gui or publish_dbg_now
 
         frame = cv2.remap(raw_frame, self.map1, self.map2, interpolation=cv2.INTER_LINEAR)
-        ranges = [float('nan')] * self.scan_n
+        edge_ranges = self._init_empty_ranges()
+        wet_detected = False
 
-        # Mark only rays inside the actual camera trapezoid as 'inf' (observed free space)
-        fov_half_angle = math.atan2(self.trap_half_width, self.trap_min_dist + self.cam_x)
-        for i in range(self.scan_n):
-            a = self.scan_amin + i * self.scan_inc
-            if abs(a) <= fov_half_angle:
-                ranges[i] = float('inf')
+        yolo_exclusion_mask = self._build_yolo_exclusion_mask()
 
-        # =====================================================================
-        # STAGE 1: YOLO26 ONNX Detection & Exclusion Mask Generation
-        # =====================================================================
-        yolo_exclusion_mask = np.full((self.img_h, self.img_w), 255, dtype=np.uint8)
+        if draw_debug and self.use_yolo_exclusion:
+            for yx, yy, yw, yh in self._yolo_boxes:
+                cv2.rectangle(frame, (yx, yy), (yx + yw, yy + yh), (255, 140, 0), 1)
 
-        if self.yolo_detector is not None:
-            if self._yolo_tick % self.yolo_skip_frames == 0:
-                self.cached_yolo_detections = self.yolo_detector.infer(frame)
-            self._yolo_tick += 1
-
-            for det in self.cached_yolo_detections:
-                yx, yy, yw, yh = det["box"]
-                conf = det["conf"]
-                cls_id = det["cls_id"]
-
-                # Zero out padded YOLO region so Canny skips already-detected obstacles
-                pad = self.yolo_mask_pad
-                x1_pad = max(0, yx - pad)
-                y1_pad = max(0, yy - pad)
-                x2_pad = min(self.img_w, yx + yw + pad)
-                y2_pad = min(self.img_h, yy + yh + pad)
-                yolo_exclusion_mask[y1_pad:y2_pad, x1_pad:x2_pad] = 0
-
-                # Project YOLO bottom floor-contact edge into LaserScan
-                contact_v = yy + yh
-                contact_u_mid = yx + (yw / 2.0)
-                if contact_v < self.scan_min_v:
-                    continue
-
-                lat_mid, fwd_mid = self.pixel_to_metric_ground(contact_u_mid, contact_v)
-                if (lat_mid is not None and fwd_mid is not None and
-                        self.trap_min_dist <= fwd_mid <= self.trap_max_dist and
-                        abs(lat_mid) <= self.trap_half_width):
-
-                    lat_l, fwd_l = self.pixel_to_metric_ground(yx, contact_v)
-                    lat_r, fwd_r = self.pixel_to_metric_ground(yx + yw, contact_v)
-
-                    if lat_l is not None and fwd_l is not None and lat_r is not None and fwd_r is not None:
-                        lat_l = max(-self.trap_half_width, min(self.trap_half_width, lat_l))
-                        lat_r = max(-self.trap_half_width, min(self.trap_half_width, lat_r))
-                        p1_map = (fwd_l + self.cam_x, -lat_l + self.cam_y)
-                        p2_map = (fwd_r + self.cam_x, -lat_r + self.cam_y)
-                    else:
-                        metric_w = max(0.08, (yw * fwd_mid) / self.K[0, 0])
-                        map_x, map_y = fwd_mid + self.cam_x, -lat_mid + self.cam_y
-                        p1_map = (map_x, map_y - metric_w / 2.0)
-                        p2_map = (map_x, map_y + metric_w / 2.0)
-
-                    self.add_segment_to_scan(ranges, p1_map, p2_map)
-
-                    if self.enable_gui:
-                        map_x, map_y = fwd_mid + self.cam_x, -lat_mid + self.cam_y
-                        cv2.rectangle(frame, (yx, yy), (yx + yw, yy + yh), (255, 140, 0), 2)
-                        cv2.line(frame, (yx, contact_v), (yx + yw, contact_v), (0, 255, 255), 3)
-                        cv2.putText(
-                            frame, f"YOLO[{cls_id}] {conf:.2f} X:{map_x:.2f}m Y:{map_y:.2f}m",
-                            (yx, max(20, yy - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 180, 0), 2
-                        )
-
-        # =====================================================================
-        # STAGE 2: Canny Contour Detection on Remaining Unmasked Regions
-        # =====================================================================
+        # Canny Contour + Wet Glare Detection on unmasked regions
         roi = frame[self.safe_horizon_y:self.img_h, 0:self.img_w]
         if roi.size > 0:
-            roi_yolo_free_mask = cv2.bitwise_and(
+            roi_free_mask = cv2.bitwise_and(
                 self.roi_valid_mask,
                 yolo_exclusion_mask[self.safe_horizon_y:self.img_h, 0:self.img_w]
             )
@@ -705,8 +651,14 @@ class HazardLaserScanNode(Node):
                 blurred_roi = cv2.medianBlur(gray_roi, self.cfg["actual_blur_kernel"])
                 edges = cv2.Canny(blurred_roi, self.cfg["canny_min"], self.cfg["canny_max"])
             edges[:5, :] = 0
-            edges_cleaned = cv2.bitwise_and(edges, edges, mask=roi_yolo_free_mask)
+            edges_cleaned = cv2.bitwise_and(edges, edges, mask=roi_free_mask)
 
+            close_k = cv2.getStructuringElement(
+                cv2.MORPH_RECT,
+                (self.cfg["actual_close_kernel"], self.cfg["actual_close_kernel"])
+            )
+
+            # Suppress all high-brightness glare borders from Canny edges so glare never leaks into contour_scan
             _, glare_mask = cv2.threshold(gray_roi, self.cfg["glare_cutoff"], 255, cv2.THRESH_BINARY)
             if self.cfg["glare_dilate"] > 0:
                 glare_k = cv2.getStructuringElement(
@@ -716,14 +668,17 @@ class HazardLaserScanNode(Node):
                 glare_mask = cv2.dilate(glare_mask, glare_k)
             edges_cleaned[glare_mask > 0] = 0
 
-            close_k = cv2.getStructuringElement(
-                cv2.MORPH_RECT,
-                (self.cfg["actual_close_kernel"], self.cfg["actual_close_kernel"])
-            )
             closed = cv2.morphologyEx(edges_cleaned, cv2.MORPH_CLOSE, close_k)
             dilated = cv2.dilate(closed, close_k, iterations=1)
 
-            contours, _ = cv2.findContours(dilated, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            wet_mask = None
+            if self.detect_wet_glare:
+                wet_mask = self._build_wet_glare_mask(roi, gray_roi, roi_free_mask, close_k)
+                detection_mask = cv2.bitwise_or(dilated, wet_mask)
+            else:
+                detection_mask = dilated
+
+            contours, _ = cv2.findContours(detection_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             raw_boxes, confidences, candidates = [], [], []
 
             for cnt in contours:
@@ -731,7 +686,16 @@ class HazardLaserScanNode(Node):
                     cnt = cv2.convexHull(cnt)
 
                 area = cv2.contourArea(cnt)
-                if area < self.cfg["min_area"]:
+                bx, by, bw, bh = cv2.boundingRect(cnt)
+
+                is_wet = False
+                if wet_mask is not None and area > 0:
+                    wet_roi_crop = wet_mask[by:by + bh, bx:bx + bw]
+                    wet_pixels = cv2.countNonZero(wet_roi_crop)
+                    is_wet = (wet_pixels / max(1.0, area)) > 0.35
+
+                min_req_area = self.wet_min_area if is_wet else self.cfg["min_area"]
+                if area < min_req_area:
                     continue
 
                 _, (rw, rh), _ = cv2.minAreaRect(cnt)
@@ -742,7 +706,6 @@ class HazardLaserScanNode(Node):
                 if short_side < self.min_pixel_height or (long_side / short_side) > self.max_aspect_ratio:
                     continue
 
-                bx, by, bw, bh = cv2.boundingRect(cnt)
                 full_poly = cv2.approxPolyDP(cnt, epsilon=self.poly_epsilon, closed=True).reshape((-1, 2)).astype(np.float32)
                 contact_poly = self.extract_lower_contact_polyline(cnt, (bx, by, bw, bh))
 
@@ -752,11 +715,14 @@ class HazardLaserScanNode(Node):
                     "bbox": [int(bx), int(by), int(bw), int(bh)],
                     "polygon": full_poly,
                     "contact_poly": contact_poly,
+                    "hazard_type": "WET" if is_wet else "Edge",
                 })
 
             nms_candidates = []
             if len(raw_boxes) > 0:
-                indices = cv2.dnn.NMSBoxes(raw_boxes, confidences, float(self.cfg["min_area"]), 0.35)
+                indices = cv2.dnn.NMSBoxes(
+                    raw_boxes, confidences, float(min(self.cfg["min_area"], self.wet_min_area)), 0.35
+                )
                 if len(indices) > 0:
                     for idx in np.array(indices).flatten():
                         nms_candidates.append(candidates[idx])
@@ -770,61 +736,57 @@ class HazardLaserScanNode(Node):
                 contact_poly = track["contact_poly"].copy()
                 contact_poly[:, 1] += self.safe_horizon_y
 
-                valid_map_pts = []
-                valid_img_pts = []
-                for (u, v) in contact_poly:
-                    if v < self.scan_min_v:
+                is_wet = track.get("hazard_type") == "WET"
+
+                if is_wet:
+                    wet_map_pts, wet_img_pts = self._project_polygon_to_ground(full_poly)
+                    if len(wet_map_pts) == 0:
                         continue
-                    lat_x, fwd_z = self.pixel_to_metric_ground(u, v)
-                    if (lat_x is not None and fwd_z is not None and
-                            self.trap_min_dist <= fwd_z <= self.trap_max_dist and
-                            abs(lat_x) <= self.trap_half_width):
-                        valid_map_pts.append((fwd_z + self.cam_x, -lat_x + self.cam_y))
-                        valid_img_pts.append((int(round(u)), int(round(v))))
+                    wet_detected = True
+                    label_pts = wet_map_pts
+                    highlight_img_pts = wet_img_pts
+                else:
+                    valid_map_pts, valid_img_pts = self._project_polygon_to_ground(contact_poly)
+                    if len(valid_map_pts) == 0:
+                        continue
+                    self.add_polyline_to_scan(edge_ranges, valid_map_pts)
+                    label_pts = valid_map_pts
+                    highlight_img_pts = valid_img_pts
 
-                if len(valid_map_pts) == 0:
-                    continue
+                if draw_debug:
+                    poly_color = (255, 165, 0) if is_wet else (0, 0, 255)
+                    label_prefix = f"Wet({int(self.wet_speed_limit_pct)}%)" if is_wet else "Edge"
 
-                self.add_polyline_to_scan(ranges, valid_map_pts)
-
-                if self.enable_gui:
-                    cv2.polylines(frame, [np.int32(np.round(full_poly))], isClosed=True, color=(0, 0, 255), thickness=2)
-                    if len(valid_img_pts) >= 2:
-                        cv2.polylines(frame, [np.array(valid_img_pts, dtype=np.int32)], isClosed=False, color=(255, 255, 0), thickness=3)
-                    for pt in valid_img_pts:
+                    cv2.polylines(frame, [np.int32(np.round(full_poly))], isClosed=True, color=poly_color, thickness=2)
+                    if not is_wet and len(highlight_img_pts) >= 2:
+                        cv2.polylines(frame, [np.array(highlight_img_pts, dtype=np.int32)], isClosed=False, color=(255, 255, 0), thickness=3)
+                    for pt in highlight_img_pts:
                         cv2.circle(frame, pt, 3, (255, 0, 255), -1)
 
-                    closest_x, closest_y = min(valid_map_pts, key=lambda p: math.hypot(p[0], p[1]))
+                    closest_x, closest_y = min(label_pts, key=lambda p: math.hypot(p[0], p[1]))
                     top_v = int(np.min(full_poly[:, 1]))
                     left_u = int(np.min(full_poly[:, 0]))
                     cv2.putText(
-                        frame, f"Edge X:{closest_x:.2f}m Y:{closest_y:.2f}m",
+                        frame, f"{label_prefix} X:{closest_x:.2f}m Y:{closest_y:.2f}m",
                         (left_u, max(20, top_v - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 2
                     )
 
-        # Draw Trapezoid Zone in GUI
-        if self.enable_gui and self.trapezoid_pts is not None:
+        # Trapezoid overlay
+        if draw_debug and self.trapezoid_pts is not None:
             overlay = frame.copy()
             cv2.fillPoly(overlay, [self.trapezoid_pts], (0, 255, 0))
             cv2.addWeighted(overlay, 0.15, frame, 0.85, 0, frame)
             cv2.polylines(frame, [self.trapezoid_pts], isClosed=True, color=(0, 255, 0), thickness=2)
 
-        # Publish the LaserScan
-        scan = LaserScan()
-        scan.header.stamp = now
-        scan.header.frame_id = self.scan_frame
-        scan.angle_min = float(self.scan_amin)
-        scan.angle_max = float(self.scan_amin + (self.scan_n - 1) * self.scan_inc)
-        scan.angle_increment = float(self.scan_inc)
-        scan.time_increment = 0.0
-        scan.scan_time = 1.0 / self.process_rate_hz
-        scan.range_min = float(self.scan_rmin)
-        scan.range_max = float(self.scan_rmax)
-        scan.ranges = ranges
-        self.scan_pub.publish(scan)
+        # Publish Lethal Edge LaserScan and direct SpeedLimit
+        self.scan_pub.publish(self._build_scan_msg(edge_ranges, now))
+        self.publish_speed_limit(wet_detected, now)
+
+        if publish_dbg_now:
+            self.publish_debug_frame(frame, now)
 
         if self.enable_gui:
-            cv2.imshow("Camera Tracking", frame)
+            cv2.imshow("Contour Hazard", frame)
             cv2.waitKey(1)
 
     def destroy_node(self):
@@ -834,7 +796,7 @@ class HazardLaserScanNode(Node):
 
 def main(args=None):
     rclpy.init(args=args)
-    node = HazardLaserScanNode()
+    node = ContourHazardNode()
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

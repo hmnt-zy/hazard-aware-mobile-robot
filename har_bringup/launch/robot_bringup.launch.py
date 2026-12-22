@@ -240,12 +240,12 @@ def generate_launch_description():
     )
 
     slam_delayed_action = TimerAction(
-        period=20.0,
+        period=25.0,
         actions=[LoggerFunc('**********************'),LoggerFunc('Starting SLAM...'),slam_launch_cmd,LoggerFunc('**********************')]
     )
 
     nav2_delayed_action = TimerAction(
-        period=25.0,
+        period=30.0,
         actions=[LoggerFunc('**********************'),LoggerFunc('Starting Nav2...'),nav2_launch_cmd,LoggerFunc('**********************')]
     )
 

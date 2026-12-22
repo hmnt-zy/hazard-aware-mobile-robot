@@ -22,6 +22,53 @@ import numpy as np
 import yaml
 import json
 import math
+import time
+from collections import deque
+
+try:
+    import psutil
+except ImportError:
+    psutil = None
+
+
+class PerfMonitor:
+    """Rolling latency / processing time / FPS / process CPU, logged by a timer."""
+    def __init__(self, node, window=30, period_sec=2.0):
+        self.log = node.get_logger()
+        self.latency = deque(maxlen=window)  # callback -> publish done, ms
+        self.proc = deque(maxlen=window)     # process_frame only, ms
+        self.done = deque(maxlen=window)     # completion timestamps
+        self.new_frames = 0
+        self.ps = psutil.Process() if psutil else None
+        if self.ps:
+            self.ps.cpu_percent(None)        # prime; first value is invalid
+        self.timer = node.create_timer(period_sec, self.report)
+
+    def record(self, t_rx, t_start):
+        t_end = time.perf_counter()
+        latency = (t_end - t_rx) * 1e3
+        proc = (t_end - t_start) * 1e3
+        self.latency.append(latency)
+        self.proc.append(proc)
+        self.done.append(t_end)
+        self.new_frames += 1
+        self.log.debug(f"frame: latency={latency:.1f} ms, proc={proc:.1f} ms")
+
+    def report(self):
+        cpu = f"{self.ps.cpu_percent(None):.0f}%" if self.ps else "n/a"
+        if not self.new_frames:
+            self.done.clear()  # keep stalls out of the next FPS window
+            self.log.warn(f"PERF: no frames processed | CPU {cpu}")
+            return
+        self.new_frames = 0
+        span = self.done[-1] - self.done[0]
+        fps = (len(self.done) - 1) / span if span > 0 else 0.0
+        n = len(self.latency)
+        self.log.info(
+            f"PERF (n={n}): latency avg/max {sum(self.latency)/n:.1f}/{max(self.latency):.1f} ms | "
+            f"proc avg/max {sum(self.proc)/n:.1f}/{max(self.proc):.1f} ms | "
+            f"FPS {fps:.1f} | CPU {cpu}"
+        )
 
 
 class TemporalContourFilter:
@@ -244,6 +291,10 @@ class ContourHazardNode(Node):
         self._frame_seq = 0
         self._last_processed_seq = -1
 
+        # Performance metrics
+        self.latest_t_rx = 0.0
+        self.perf = PerfMonitor(self, window=30, period_sec=2.0)
+
         # Latest YOLO detections (for exclusion mask)
         self._yolo_boxes = []
         self._yolo_rx_time = None
@@ -416,8 +467,10 @@ class ContourHazardNode(Node):
         return cfg
 
     def image_callback(self, msg):
+        t_rx = time.perf_counter()
         try:
             self.latest_frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding='passthrough')
+            self.latest_t_rx = t_rx
             self._frame_seq += 1
         except Exception as e:
             self.get_logger().error(f'Failed to convert image from {self.image_topic}: {e}')
@@ -612,6 +665,8 @@ class ContourHazardNode(Node):
     def process_frame(self):
         if self.latest_frame is None or self._frame_seq == self._last_processed_seq:
             return
+        t_start = time.perf_counter()
+        t_rx = self.latest_t_rx
         self._last_processed_seq = self._frame_seq
 
         raw_frame = self.latest_frame
@@ -788,6 +843,8 @@ class ContourHazardNode(Node):
         if self.enable_gui:
             cv2.imshow("Contour Hazard", frame)
             cv2.waitKey(1)
+
+        self.perf.record(t_rx, t_start)
 
     def destroy_node(self):
         cv2.destroyAllWindows()

@@ -1,6 +1,16 @@
 # Hazard-Aware Mobile Robot (HAR) using Nav2 & SLAM
 
-An autonomous differential-drive mobile robot system developed in **ROS 2** that enhances traditional 2D LiDAR navigation by integrating **vision-based ground hazard detection**. Ground-level obstacles, floor transitions, debris, and low-profile objects undetected by planar LiDAR are identified via monocular computer vision, projected onto the ground plane using Inverse Perspective Mapping (IPM), and injected as a virtual laser scan into the **Nav2** local costmap for dynamic collision avoidance.
+An autonomous differential-drive mobile robot system built with **ROS 2** that extends standard 2D LiDAR navigation with **vision-based ground hazard detection** and **YOLO26 ONNX dynamic obstacle speed limiting**.
+
+Low-profile ground obstacles that fall below the planar LiDAR scan are detected from a monocular USB camera via contour analysis and Inverse Perspective Mapping (IPM), then injected as a virtual `LaserScan` (`/hazard/contour_scan`) into the **Nav2** local and global costmaps as well as the **Collision Monitor**. In parallel, a YOLO26 ONNX detector identifies dynamic obstacles (people, cats, dogs) and caps robot speed via `/speed_limit`.
+
+> [!IMPORTANT]
+> **`robot_bringup.launch.py` is the total (all-in-one) launch file** for the complete robot system.
+> - On the pre-configured robot environment, run **`~/launch_setup.sh`** (activates the existing virtualenv, sources `~/hazard_ws/install/setup.bash`, prevents duplicate launches, and runs `robot_bringup.launch.py`).
+> - Directly via ROS 2:
+>   ```bash
+>   ros2 launch har_bringup robot_bringup.launch.py use_composition:=True enable_yolo:=true
+>   ```
 
 ---
 
@@ -9,389 +19,405 @@ An autonomous differential-drive mobile robot system developed in **ROS 2** that
 - [Overview](#overview)
 - [System Architecture](#system-architecture)
 - [Workspace Packages](#workspace-packages)
-- [Main Launch File: `bringup.launch.py`](#main-launch-file-bringuplaunchpy)
-- [Hardware Specifications & Kinematics](#hardware-specifications--kinematics)
-- [Vision-Based Hazard Detection](#vision-based-hazard-detection)
-- [Installation & Build](#installation--build)
+- [Total Launch File: `robot_bringup.launch.py`](#total-launch-file-robot_bringuplaunchpy)
+- [Launch Arguments Reference](#launch-arguments-reference)
+- [Setup & Installation](#setup--installation)
 - [Hardware & Udev Setup](#hardware--udev-setup)
-- [Running the Robot](#running-the-robot)
+- [Configuration Notes](#configuration-notes)
+- [Usage](#usage)
 - [ROS 2 Interfaces & TF Tree](#ros-2-interfaces--tf-tree)
 - [Troubleshooting](#troubleshooting)
+- [Maintainer & License](#maintainer--license)
 
 ---
 
 ## Overview
 
-Traditional 2D LiDAR planar scanners are mounted at a fixed height and can only sense obstacles across a single 2D horizontal plane. Low-profile obstacles, cords, steps, toys, or floor-level debris fall below the LiDAR scan plane and are invisible to standard mapping and navigation.
+Planar 2D LiDAR scanners only sense obstacles at a fixed horizontal height. Low-profile hazards on the floor (cables, debris, steps, small objects) pass beneath the scan plane undetected.
 
-The **Hazard-Aware Mobile Robot (HAR)** solves this by coupling:
-1. **Physical RPLiDAR A1/A2**: 360° obstacle sensing and mapping on `/scan`.
-2. **Ground Hazard Vision Perception (`har_perception`)**: Real-time monocular image processing, edge/glare filtering, contour evaluation, temporal tracking, and ground projection that synthesizes a virtual obstacle scan on `/hazard/scan`.
-3. **Dual-Source Nav2 Local Costmap**: Merges physical LiDAR scans with the vision hazard scan to generate inflation and obstacle layers, enabling the robot to route around both tall obstacles and low ground hazards.
+The **Hazard-Aware Mobile Robot (HAR)** combines three perception and control layers:
 
-```mermaid
-flowchart TD
-    subgraph Hardware ["Hardware Layer"]
-        LIDAR["RPLiDAR A1/A2 (/dev/lidar)"]
-        CAM["Monocular Camera (/dev/camera)"]
-        MCU["Microcontroller / Arduino (/dev/arduino)"]
-    end
-
-    subgraph Perception_Hardware ["Drivers & Processing"]
-        RPLIDAR_NODE["rplidar_composition"]
-        CAM_NODE["camera_pub.py"]
-        HAZARD_NODE["hazard_scan_node.py (IPM & Contours)"]
-        SERIAL_NODE["serial_bridge.py"]
-        ODOM_NODE["odom_pub.py"]
-        CMD_NODE["cmd_vel_bridge.py"]
-    end
-
-    subgraph Navigation_Stack ["Mapping & Navigation"]
-        SLAM["SLAM Toolbox (online_async)"]
-        NAV2["Nav2 Stack (Costmaps, BT Navigator, Planners)"]
-        RSP["robot_state_publisher (BB2.urdf)"]
-    end
-
-    LIDAR -->|Raw serial| RPLIDAR_NODE
-    RPLIDAR_NODE -->|/scan| SLAM
-    RPLIDAR_NODE -->|/scan| NAV2
-
-    CAM --> CAM_NODE
-    CAM_NODE -->|/camera/image_raw| HAZARD_NODE
-    HAZARD_NODE -->|/hazard/scan| NAV2
-
-    MCU <-->|Serial V: & T: strings| SERIAL_NODE
-    SERIAL_NODE -->|/serial_out| ODOM_NODE
-    ODOM_NODE -->|/odom & TF| SLAM
-    ODOM_NODE -->|/odom & TF| NAV2
-
-    NAV2 -->|/cmd_vel| CMD_NODE
-    CMD_NODE -->|/serial_in| SERIAL_NODE
-
-    RSP -->|Robot Model TF| NAV2
-```
+1. **RPLiDAR A1/A2 (`/scan`)**: 360° planar distance sensing for mapping, localization, and obstacle avoidance.
+2. **Contour Ground Hazard Detection (`contour_hazard_3.py`)**: Undistorts the camera stream, filters glare and horizon regions within a forward ground trapezoid, tracks stabilized contours over time, projects lower contact polylines to metric ground coordinates via IPM, and publishes `/hazard/contour_scan` (plus optional wet/glare speed limiting on `/speed_limit`).
+3. **YOLO26 Dynamic Obstacle Detection (`yolo_hazard_node_3.py`)**: Runs ONNX Runtime CPU inference (`yolo26n.onnx`) on the lower portion of the camera frame to detect dynamic classes (`person`, `cat`, `dog` by default), publishing JSON detections on `/hazard/yolo_detections` and throttling Nav2 velocity via `/speed_limit`.
 
 ---
 
 ## System Architecture
 
-The robot system is structured across 6 ROS 2 packages:
+```mermaid
+flowchart TD
+    subgraph Hardware ["Hardware Layer"]
+        LIDAR["RPLiDAR A1/A2 (/dev/lidar)"]
+        CAM["USB Camera (/dev/camera)"]
+        MCU["Arduino / Motor Controller (/dev/arduino)"]
+    end
 
-| Package | Role | Description |
-|---|---|---|
-| **`har_bringup`** | **Orchestration & Startup** | Houses the central system launch file (`bringup.launch.py`) that coordinates all hardware, perception, SLAM, and Nav2 nodes with staggered startup delays. |
-| **`har_description`** | **Robot Model & Kinematics** | Contains the SolidWorks-exported robot model (`BB2.urdf`), STL meshes, joints, and launch files for `robot_state_publisher`. |
-| **`har_hardware`** | **Hardware Drivers & Odometry** | Implements the serial bridge to the motor controller, differential drive kinematics converter (`cmd_vel_bridge.py`), odometry calculator (`odom_pub.py`), and camera publisher (`camera_pub.py`). |
-| **`har_perception`** | **Hazard Detection & Vision** | Monocular ground-hazard detection node (`hazard_scan_node.py`), inverse perspective mapping, temporal IoU tracker, lens calibration data, and vision filters. |
-| **`har_slam`** | **Simultaneous Localization & Mapping** | Configured `slam_toolbox` asynchronous online SLAM (`mapper_params_online_async.yaml`) generating 2D occupancy grids and publishing `map -> odom` transform. |
-| **`har_navigation`** | **Autonomous Path Planning** | Configured `nav2_params.yaml` incorporating dual observation sources (`/scan` and `/hazard/scan`) into the local costmap, controller server, planner, and behavior trees. |
+    subgraph Nodes ["ROS 2 Hardware & Perception Nodes"]
+        RSP["robot_state_publisher (BB2.urdf)"]
+        RPLIDAR["rplidar_composition"]
+        BASE["robot_base_node.py"]
+        CAMPUB["camera_pub.py"]
+        CONTOUR["contour_hazard_3.py"]
+        YOLO["yolo_hazard_node_3.py (optional)"]
+    end
+
+    subgraph Nav ["SLAM & Nav2 Stack"]
+        SLAM["slam_toolbox (online_async)"]
+        NAV2["Nav2 Stack (nav2_container)"]
+    end
+
+    LIDAR -->|Serial 115200| RPLIDAR
+    RPLIDAR -->|/scan| SLAM
+    RPLIDAR -->|/scan| NAV2
+
+    MCU <-->|Serial T: / V: 115200| BASE
+    BASE -->|/odom, /joint_states & TF odom->base_footprint| SLAM
+    BASE -->|/odom & TF| NAV2
+    NAV2 -->|/cmd_vel| BASE
+
+    CAM --> CAMPUB
+    CAMPUB -->|/camera/image_raw| CONTOUR
+    CAMPUB -->|/camera/image_raw| YOLO
+
+    CONTOUR -->|/hazard/contour_scan| NAV2
+    YOLO -->|/speed_limit| NAV2
+    YOLO -->|/hazard/yolo_detections| CONTOUR
+
+    RSP -->|TF tree| NAV2
+```
 
 ---
 
-## Main Launch File: `bringup.launch.py`
+## Workspace Packages
 
-The main entry point for the entire robot system is:
+| Package | Role | Key Installed Artifacts |
+|---|---|---|
+| **`har_bringup`** | System orchestration | `launch/robot_bringup.launch.py` (**total launch file**) plus helper/legacy launch files (`robot_slam.launch.py`, `robot_navigation.launch.py`, `navslam.launch.py`, `script.launch.py`). |
+| **`har_description`** | Robot model & TF | `urdf/BB2.urdf`, STL meshes, and `launch/description.launch.py`. |
+| **`har_hardware`** | Sensors & motor base | `scripts/camera_pub.py` and `scripts/robot_base_node.py` (combined serial bridge, `cmd_vel` converter, odometry, and joint state publisher). |
+| **`har_perception`** | Vision hazard detection | `scripts/contour_hazard_3.py`, `scripts/yolo_hazard_node_3.py`, camera calibration (`config/calibration-data.yaml`), vision config (`config/new_config.json`), and `config/yolo26n.onnx`. |
+| **`har_slam`** | 2D SLAM | `launch/slam.launch.py`, `config/mapper_params_online_async.yaml`, and saved maps (`maps/map1.yaml`, `maps/map1.pgm`). |
+| **`har_navigation`** | Nav2 stack | `launch/navigation.launch.py`, `launch/custom_navigation_launch.py`, `launch/localization.launch.py`, `config/nav2_params.yaml`, and `config/custom_behaviour_tree.xml`. |
+
+---
+
+## Total Launch File: `robot_bringup.launch.py`
+
+`har_bringup/launch/robot_bringup.launch.py` is the **total launch file** that brings up the entire robot stack in staged order using `TimerAction` delays:
 
 ```bash
-ros2 launch har_bringup bringup.launch.py
+ros2 launch har_bringup robot_bringup.launch.py
 ```
 
-> [!IMPORTANT]
-> **Primary Launch Target**: `har_bringup/launch/bringup.launch.py` is the only production launch file intended for running the complete robot system. Other launch files within `har_bringup` (`navslam.launch.py`, `script.launch.py`) were test-only prototypes and should be ignored.
+### Startup Sequence
 
-### Launch Sequence & Staggered Timing
-
-Because sensor drivers, serial interfaces, and transform broadcasters require time to initialize before higher-level mapping and navigation nodes can resolve coordinates, `bringup.launch.py` implements a staged launch sequence using `TimerAction`:
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant Bringup as bringup.launch.py
-    participant HW as Hardware & Perception (T=0s)
-    participant Serial as Serial Bridge (T=5s)
-    participant SLAM as SLAM Toolbox (T=15s)
-    participant Nav2 as Nav2 Stack (T=20s)
-
-    Bringup->>HW: Launch robot_state_publisher, odom_pub, cmd_vel_bridge, hazard_node, rplidar
-    Note over HW: Urdf TF, camera perception, & LiDAR scanning start
-    Bringup->>Serial: TimerAction (delay: 5.0s) -> Start serial_bridge
-    Note over Serial: Opens /dev/arduino, begins streaming encoder ticks
-    Bringup->>SLAM: TimerAction (delay: 15.0s) -> Start SLAM Toolbox
-    Note over SLAM: Generates occupancy grid from /scan & odom TF
-    Bringup->>Nav2: TimerAction (delay: 20.0s) -> Start Nav2 Bringup
-    Note over Nav2: Activates dual-scan costmaps (/scan + /hazard/scan) & planner
-```
-
-1. **Immediate (T = 0.0s)**:
-   - `robot_state_publisher`: Publishes static robot geometry and link transforms from `BB2.urdf`.
-   - `odom_pub`: Prepares odometry calculation and initializes the `odom -> base_footprint` TF frame.
-   - `cmd_vel_bridge`: Differential drive conversion node listening to `/cmd_vel`.
-   - `hazard_node`: Vision detection node listening to camera images and calculating ground projections.
-   - `rplidar_composition`: Starts RPLiDAR driver on `/dev/lidar`, streaming `/scan`.
-2. **Serial Initialization (T = 5.0s)**:
-   - `serial_bridge`: Opens `/dev/arduino` (115200 baud). Delay ensures ROS topic publishers/subscribers are fully registered before high-frequency serial streaming starts.
-3. **SLAM Initialization (T = 15.0s)**:
-   - Launches `har_slam/launch/slam.launch.py` with `mapper_params_online_async.yaml`. Delay guarantees steady odometry and laser scan availability.
-4. **Nav2 Navigation Stack (T = 20.0s)**:
-   - Launches `har_navigation/launch/navigation.launch.py` with `nav2_params.yaml`. Delay guarantees that SLAM has established the `map -> odom` transform and initialized the initial map.
+| Delay | Component | Notes |
+|---|---|---|
+| **0.0 s** | `robot_state_publisher` | Loads `har_description/urdf/BB2.urdf` (when `use_sim_time:=false`). |
+| **0.0 s** | `rplidar_composition` | RPLiDAR driver on `/dev/lidar` at `115200` baud, `frame_id: laser`, `angle_compensate: true`, `auto_standby: true`. |
+| **5.0 s** | `robot_base_node.py` | Connects to `/dev/arduino`, subscribes to `/cmd_vel`, publishes `/odom`, `/joint_states`, and `odom -> base_footprint` TF (`ticks_per_rev: 4680.0`, `publish_serial_topics: false`). |
+| **10.0 s** | `camera_pub.py` | Opens `/dev/camera` (640x480 @ 30 Hz) and publishes `/camera/image_raw` and `/camera/camera_info`. |
+| **20.0 s** | `contour_hazard_3.py` | Publishes `/hazard/contour_scan` (launched with `detect_wet_glare: false`). |
+| **20.0 s** | `yolo_hazard_node_3.py` | Launched only when `enable_yolo:=true`; publishes `/hazard/yolo_detections` and `/speed_limit`. |
+| **20.0 s** | `har_slam/launch/slam.launch.py` | Starts `slam_toolbox` (`online_async`) with `mapper_params_online_async.yaml`. |
+| **25.0 s** | `har_navigation/launch/navigation.launch.py` | Starts Nav2 (`controller_server`, `smoother_server`, `planner_server`, `behavior_server`, `velocity_smoother`, `collision_monitor`, `bt_navigator`, and lifecycle manager) with `nav2_params.yaml`. |
 
 ### Launch Arguments
 
-You can override default parameters when launching `bringup.launch.py`:
-
-| Argument | Default Value | Description |
+| Argument | Default | Description |
 |---|---|---|
-| `use_sim_time` | `false` | Set to `true` when testing against Gazebo simulation. |
-| `urdf_file` | `BB2.urdf` | Name of the URDF robot description file in `har_description/urdf/`. |
-| `slam_params_file` | `mapper_params_online_async.yaml` | Path to the SLAM Toolbox configuration file. |
-| `nav2_params_file` | `nav2_params.yaml` | Path to the Nav2 parameters YAML in `har_navigation/config/`. |
-| `slam_delay` | `15.0` | Delay in seconds before launching SLAM Toolbox. |
-| `nav2_delay` | `20.0` | Delay in seconds before launching Nav2. |
+| `use_sim_time` | `false` | Use simulation clock if `true`, hardware clock if `false`. |
+| `use_composition` | `True` | Run Nav2 servers inside `component_container_isolated` (`nav2_container`). |
+| `enable_yolo` | `true` | Enable or disable `yolo_hazard_node_3.py` inference. |
+| `urdf_file` | `BB2.urdf` | URDF file name in `har_description/urdf/`. |
+| `slam_params_file` | `har_slam/config/mapper_params_online_async.yaml` | Full path to the SLAM Toolbox parameter YAML file. |
+| `nav2_params_file` | `nav2_params.yaml` | Parameter file name inside `har_navigation/config/`. |
 
-Example running with custom delays:
-```bash
-ros2 launch har_bringup bringup.launch.py slam_delay:=10.0 nav2_delay:=15.0
-```
 
----
-
-## Hardware Specifications & Kinematics
-
-### Physical Robot Dimensions
-- **Drive Type**: Two-wheel differential drive with passive casters.
-- **Wheel Separation (Track Width)**: `0.185 m` (185 mm).
-- **Wheel Radius**: `0.033 m` (33 mm, 66 mm wheel diameter).
-- **Encoder Resolution**: `2340.0` ticks per full wheel revolution.
-- **Camera Mount**: Forward-facing at `0.17 m` height above ground with `15.0°` downward pitch.
-
-### Microcontroller Serial Protocol
-The ROS host communicates with the Arduino motor controller over USB serial (`/dev/arduino` @ 115200 baud):
-
-1. **Velocity Commands (ROS -> Arduino)**:
-   - Topic: `/serial_in` (published by `cmd_vel_bridge.py`)
-   - Format: `T:<left_ticks_per_sec>,<right_ticks_per_sec>\n`
-   - Example: `T:450.25,-450.25`
-2. **Wheel Encoder Telemetry (Arduino -> ROS)**:
-   - Topic: `/serial_out` (read by `serial_bridge.py` and processed by `odom_pub.py`)
-   - Format: `V:<left_ticks_per_sec>,<right_ticks_per_sec>\n`
-   - Example: `V:448.10,-447.80`
-
-### Odometry & Kinematics Calculation
-- `odom_pub.py` converts wheel tick velocities into metric velocity:
-  $$v_{\text{left}} = \text{ticks/s} \times \frac{2\pi \cdot r_{\text{left}}}{\text{TICKS\_PER\_REV}}$$
-  $$v = \frac{v_{\text{right}} + v_{\text{left}}}{2}, \quad \omega = \frac{v_{\text{right}} - v_{\text{left}}}{\text{WHEEL\_SEPARATION}}$$
-- Publishes:
-  - `nav_msgs/msg/Odometry` on `/odom`
-  - `sensor_msgs/msg/JointState` on `/joint_states` (joints `j1` and `j2`)
-  - TF transform: `odom -> base_footprint`
+> [!NOTE]
+> The other launch files in `har_bringup/launch/` (`robot_slam.launch.py`, `robot_navigation.launch.py`, `navslam.launch.py`, `script.launch.py`) are partial/testing launch files. For full autonomous operation, always use **`robot_bringup.launch.py`**.
 
 ---
 
-## Vision-Based Hazard Detection
-
-The package `har_perception` runs `hazard_scan_node.py` which extracts obstacles from the ground plane:
-
-```
-[Camera Image]
-      │
-      ▼
-[Lens Undistortion (K, D matrices)]
-      │
-      ▼
-[Horizon Cutoff ROI (excludes ceiling/walls based on camera pitch)]
-      │
-      ▼
-[Median Blur + Canny Edge Detection + Glare Suppression]
-      │
-      ▼
-[Morphological Closing + Contour Extraction + Floor Transition Filter]
-      │
-      ▼
-[Temporal Box Filter (IoU tracking across frames to eliminate jitter)]
-      │
-      ▼
-[Inverse Perspective Mapping (Ground Contact (u, v) -> Metric (x, y))]
-      │
-      ▼
-[Virtual sensor_msgs/LaserScan published on /hazard/scan]
-```
-
-### Nav2 Costmap Integration
-In `har_navigation/config/nav2_params.yaml`, the Nav2 `local_costmap` is configured with multiple observation sources:
-
-```yaml
-local_costmap:
-  local_costmap:
-    ros__parameters:
-      obstacle_layer:
-        enabled: true
-        observation_sources: scan hazard_scan
-        scan:
-          topic: /scan
-          data_type: "LaserScan"
-          marking: true
-          clearing: true
-        hazard_scan:
-          topic: /hazard/scan
-          data_type: "LaserScan"
-          marking: true
-          clearing: true
-```
-
-When an obstacle appears on the floor in front of the camera, `hazard_scan_node.py` computes its metric ground footprint and marks cells directly into the Nav2 obstacle layer, preventing collisions before the robot approaches.
-
----
-
-## Installation & Build
+## Setup & Installation
 
 ### Prerequisites
-- **OS**: Ubuntu 24.04 LTS (or Ubuntu 22.04 LTS)
-- **ROS 2**: Jazzy Jalisco (or Humble Hawksbill)
-- **Hardware Drivers & Dependencies**:
-  ```bash
-  sudo apt update
-  sudo apt install -y \
-      ros-$ROS_DISTRO-navigation2 \
-      ros-$ROS_DISTRO-nav2-bringup \
-      ros-$ROS_DISTRO-slam-toolbox \
-      ros-$ROS_DISTRO-rplidar-ros \
-      ros-$ROS_DISTRO-robot-state-publisher \
-      ros-$ROS_DISTRO-cv-bridge \
-      ros-$ROS_DISTRO-tf2-ros \
-      python3-serial \
-      python3-opencv \
-      python3-numpy \
-      python3-yaml
-  ```
 
-### Build Workspace
-Clone or place the repository inside your ROS 2 workspace `src/` directory:
+- **OS**: Ubuntu 24.04 LTS (recommended) or Ubuntu 22.04 LTS
+- **ROS 2**: Jazzy Jalisco (tested) or Humble Hawksbill
+- **Python**: 3.12 (Ubuntu 24.04) / 3.10 (Ubuntu 22.04)
+
+### 1. Create a Workspace & Clone
 
 ```bash
-# Create ROS 2 workspace
-mkdir -p ~/har_ws/src
-cd ~/har_ws/src
+mkdir -p ~/hazard_ws/src
+cd ~/hazard_ws/src
+git clone -b develop https://github.com/intern-asimov/custom_hazard_navigation--task9.git
+```
 
-# Clone the repository
-git clone https://github.com/hmnt-zy/hazard-aware-mobile-robot.git
+### 2. Install ROS 2 System Dependencies
 
-# Build packages
-cd ~/har_ws
+Install system dependencies via `rosdep` (recommended):
+
+```bash
+cd ~/hazard_ws
+sudo apt update
+rosdep update
+rosdep install --from-paths src --ignore-src -r -y
+```
+
+Or install the required ROS 2 and system Python packages manually:
+
+```bash
+sudo apt install -y \
+    ros-$ROS_DISTRO-navigation2 \
+    ros-$ROS_DISTRO-nav2-bringup \
+    ros-$ROS_DISTRO-slam-toolbox \
+    ros-$ROS_DISTRO-rplidar-ros \
+    ros-$ROS_DISTRO-robot-state-publisher \
+    ros-$ROS_DISTRO-joint-state-publisher-gui \
+    ros-$ROS_DISTRO-cv-bridge \
+    ros-$ROS_DISTRO-tf2-ros \
+    ros-$ROS_DISTRO-teleop-twist-keyboard \
+    python3-numpy \
+    python3-opencv \
+    python3-serial \
+    python3-yaml \
+    python3-pip
+```
+
+### 3. Install Python Dependencies (`requirements.txt`)
+
+A [`requirements.txt`](requirements.txt) file is provided at the root of this repository for the Python runtime dependencies (`numpy<2`, `opencv-python`, `PyYAML`, `pyserial`, `onnxruntime`).
+
+**Recommended on Ubuntu 24.04 / ROS 2 Jazzy** (to avoid pip overriding apt's `python3-opencv` / `numpy` used by `cv_bridge`):
+
+```bash
+# Install apt packages above for numpy, opencv, pyserial, PyYAML, then install onnxruntime:
+pip install --break-system-packages "onnxruntime==1.32.0"
+```
+
+**Or install everything from `requirements.txt`** (for a fresh Python environment / virtualenv):
+
+```bash
+pip install -r ~/hazard_ws/src/custom_hazard_navigation--task9/requirements.txt
+# Add --break-system-packages on Ubuntu 24.04 if installing into system Python
+```
+
+### 4. Build & Source the Workspace
+
+```bash
+cd ~/hazard_ws
+source /opt/ros/$ROS_DISTRO/setup.bash
 colcon build --symlink-install
+source ~/hazard_ws/install/setup.bash
+```
 
-# Source setup
-source ~/har_ws/install/setup.bash
+*(Optional)* Add sourcing to your `~/.bashrc`:
+
+```bash
+echo "source /opt/ros/$ROS_DISTRO/setup.bash" >> ~/.bashrc
+echo "source ~/hazard_ws/install/setup.bash" >> ~/.bashrc
 ```
 
 ---
 
 ## Hardware & Udev Setup
 
-To prevent serial port name collisions (`/dev/ttyUSB0`, `/dev/ttyUSB1`, `/dev/video0`), persistent udev rules are recommended for the Arduino, RPLiDAR, and Camera.
+The launch and hardware nodes expect persistent device symlinks:
 
-1. Find device Vendor ID and Product ID:
+- `/dev/lidar` — RPLiDAR A1/A2 (115200 baud)
+- `/dev/arduino` — Motor controller microcontroller (115200 baud)
+- `/dev/camera` — USB monocular camera
+
+1. Find your device vendor and product IDs:
    ```bash
    lsusb
    ```
-2. Create `/etc/udev/rules.d/99-har.rules`:
-   ```bash
-   sudo nano /etc/udev/rules.d/99-har.rules
-   ```
-3. Add rules mapping your devices (adjust `idVendor` and `idProduct` to match your devices):
+2. Create `/etc/udev/rules.d/99-har.rules` (replace `idVendor`/`idProduct` with your actual values):
    ```udev
-   # RPLiDAR USB device -> /dev/lidar
+   # RPLiDAR -> /dev/lidar
    KERNEL=="ttyUSB*", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", MODE:="0666", SYMLINK+="lidar"
 
    # Arduino / Motor Controller -> /dev/arduino
-   KERNEL=="ttyACM*" OR KERNEL=="ttyUSB*", ATTRS{idVendor}=="2341", ATTRS{idProduct}=="0043", MODE:="0666", SYMLINK+="arduino"
+   KERNEL=="ttyACM*", ATTRS{idVendor}=="2341", ATTRS{idProduct}=="0043", MODE:="0666", SYMLINK+="arduino"
 
    # USB Camera -> /dev/camera
    KERNEL=="video*", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="6366", MODE:="0666", SYMLINK+="camera"
    ```
-4. Reload udev rules and replug devices:
+3. Reload rules and add your user to `dialout` and `video` groups:
    ```bash
-   sudo udevadm control --reload-rules
-   sudo udevadm trigger
+   sudo udevadm control --reload-rules && sudo udevadm trigger
    sudo usermod -aG dialout,video $USER
    ```
+   Log out and back in for group changes to take effect.
+
+### Robot Kinematics & Serial Protocol (`robot_base_node.py`)
+
+| Parameter | Default (in `robot_bringup.launch.py`) | Description |
+|---|---|---|
+| `port` | `/dev/arduino` | Serial device path. |
+| `baudrate` | `115200` | Serial baud rate. |
+| `wheel_base` | `0.185` m | Distance between left and right wheels. |
+| `wheel_radius_l` / `wheel_radius_r` | `0.033` m | Wheel radii. |
+| `ticks_per_rev` | `4680.0` | Encoder counts per wheel revolution. |
+| `publish_serial_topics` | `False` | Enable `/serial_in` and `/serial_out` debug topics when `True`. |
+
+- **ROS → Arduino**: `T:<left_ticks_per_sec>,<right_ticks_per_sec>\n`
+- **Arduino → ROS**: `V:<left_ticks_per_sec>,<right_ticks_per_sec>\n`
 
 ---
 
-## Running the Robot
+## Configuration Notes
 
-### 1. Launch Complete System
-Ensure sensors and Arduino are connected, then execute:
+Before running on a new machine, check these file paths and config files:
+
+1. **Camera calibration file in `camera_pub.py`**:
+   `har_hardware/scripts/camera_pub.py` defaults its `calibration_file` parameter to `/home/madhan/Downloads/hz_calibration.npz`. Update this path to point to your camera's `.npz` file (containing `camera_matrix` and `dist_coeffs`) or pass `-p calibration_file:=/path/to/your_calibration.npz` when running `camera_pub.py` standalone.
+2. **Perception calibration & tuning**:
+   - `har_perception/config/calibration-data.yaml` — camera intrinsics & distortion used by `contour_hazard_3.py` and `yolo_hazard_node_3.py`.
+   - `har_perception/config/new_config.json` — blur, Canny edge thresholds, and glare cutoff for `contour_hazard_3.py`.
+   - `har_perception/config/yolo26n.onnx` — ONNX model used by `yolo_hazard_node_3.py`.
+3. **Nav2 map path (localization mode)**:
+   `har_navigation/config/nav2_params.yaml` sets `map_server.ros__parameters.yaml_filename` to `/home/madhan/hazard_ws/src/har_slam/maps/map1.yaml`. Update this if you run `map_server` directly using that parameter file (note: `har_navigation/launch/localization.launch.py` defaults to `har_slam/maps/map1.yaml` via `FindPackageShare`).
+
+---
+
+## Usage
+
+### 1. Pre-Configured Robot Environment (`~/launch_setup.sh`)
+
+On the robot machine (`yashika-desktop`), a helper script `~/launch_setup.sh` is provided in the home directory to reuse the already set-up environment and start the full stack:
 
 ```bash
-ros2 launch har_bringup bringup.launch.py
+~/launch_setup.sh
 ```
 
-Watch the terminal logs as nodes launch in order:
-- `T = 0s`: Robot state publisher, odometry, command bridge, hazard scanner, and LiDAR start.
-- `T = 5s`: Arduino serial bridge establishes connection.
-- `T = 15s`: SLAM Toolbox begins async mapping.
-- `T = 20s`: Nav2 initializes costmaps and behavior tree navigators.
+What `~/launch_setup.sh` does:
+1. Activates the existing Python virtual environment (`$HOME/hemand_tests/prod_env/bin/activate`) if not already active.
+2. Sources the workspace overlay (`$HOME/hazard_ws/install/setup.bash`) if not already in `AMENT_PREFIX_PATH`.
+3. Checks via `pgrep` whether `ros2 launch har_bringup robot_bringup.launch.py` is already running and exits safely without spawning a duplicate instance.
+4. Launches the full stack with:
+   ```bash
+   exec ros2 launch har_bringup robot_bringup.launch.py use_composition:=True enable_yolo:=true
+   ```
 
-### 2. (Optional) Camera Publisher
-If the camera publisher is run as a standalone node or separate stream:
+> [!TIP]
+> If the script is not yet executable, run `chmod +x ~/launch_setup.sh` once.
+
+### 2. Launch the Complete Robot System Directly
+
+If your virtualenv and workspace are already sourced, connect the RPLiDAR, Arduino, and USB camera, then run the total launch file directly:
+
 ```bash
-ros2 run har_hardware camera_pub.py
+ros2 launch har_bringup robot_bringup.launch.py
 ```
 
-### 3. Manual Teleoperation
-To drive the robot manually for map generation or testing:
+#### Common Options
+
+Disable YOLO dynamic obstacle inference (lower CPU usage):
+
+```bash
+ros2 launch har_bringup robot_bringup.launch.py enable_yolo:=false
+```
+
+Run Nav2 without component composition (separate OS processes, useful for debugging):
+
+```bash
+ros2 launch har_bringup robot_bringup.launch.py use_composition:=False
+```
+
+Use a custom Nav2 or SLAM parameter file:
+
+```bash
+ros2 launch har_bringup robot_bringup.launch.py \
+    nav2_params_file:=nav2_params.yaml \
+    slam_params_file:=/path/to/mapper_params_online_async.yaml
+```
+
+### 3. Visualize & Send Goals in RViz2
+
+In a separate sourced terminal:
+
+```bash
+rviz2
+```
+
+- Set **Fixed Frame** to `map`.
+- Add displays:
+  - **RobotModel** (`/robot_description`)
+  - **Map** (`/map`, `/global_costmap/costmap`, `/local_costmap/costmap`)
+  - **LaserScan** (`/scan` and `/hazard/contour_scan`)
+  - **Path** (`/plan`)
+  - **Image** (optional debug streams: `/hazard/contour_debug_image`, `/hazard/yolo_debug_image`)
+- Use the **Nav2 Goal** tool to command autonomous navigation targets.
+
+### 4. Manual Teleoperation
+
 ```bash
 ros2 run teleop_twist_keyboard teleop_twist_keyboard
 ```
 
-### 4. RViz2 Visualization & Autonomous Navigation
-Open RViz2 to visualize mapping and command goals:
-```bash
-rviz2
-```
-- Set **Fixed Frame** to `map`.
-- Add displays:
-  - **RobotModel** (`/robot_description`)
-  - **LaserScan** (Topic: `/scan` with red color)
-  - **LaserScan** (Topic: `/hazard/scan` with blue/yellow color)
-  - **Map** (Topic: `/map`)
-  - **Map** (Topic: `/global_costmap/costmap`)
-  - **Map** (Topic: `/local_costmap/costmap`)
-  - **Path** (Topic: `/plan`)
-- Use the **Nav2 Goal** tool in the RViz toolbar to send navigation targets to the robot.
+### 5. Save the Map
 
-### 5. Saving the Generated Map
-Once mapping is complete:
+Once SLAM mapping is complete:
+
 ```bash
-ros2 run nav2_map_server map_saver_cli -f ~/my_room_map
+ros2 run nav2_map_server map_saver_cli -f ~/my_map
+```
+
+### 6. Running Individual Components (Optional / Debugging)
+
+```bash
+# Robot model + joint state publisher GUI
+ros2 launch har_description description.launch.py
+
+# Hardware nodes individually
+ros2 run har_hardware robot_base_node.py --ros-args -p port:=/dev/arduino -p ticks_per_rev:=4680.0
+ros2 run har_hardware camera_pub.py --ros-args -p camera_index:=/dev/camera -p calibration_file:=/path/to/hz_calibration.npz
+
+# Perception nodes individually
+ros2 run har_perception contour_hazard_3.py --ros-args -p detect_wet_glare:=false
+ros2 run har_perception yolo_hazard_node_3.py
+
+# SLAM or Nav2 individually
+ros2 launch har_slam slam.launch.py
+ros2 launch har_navigation navigation.launch.py
+ros2 launch har_navigation localization.launch.py map:=/path/to/map.yaml
 ```
 
 ---
 
 ## ROS 2 Interfaces & TF Tree
 
-### Published / Subscribed Topics
+### Key Topics
 
-| Topic | Type | Provider / Consumer | Description |
+| Topic | Type | Publisher → Subscriber | Description |
 |---|---|---|---|
-| `/scan` | `sensor_msgs/msg/LaserScan` | `rplidar_composition` -> SLAM, Nav2 | 360° planar distance measurements |
-| `/hazard/scan` | `sensor_msgs/msg/LaserScan` | `hazard_scan_node.py` -> Nav2 | Virtual laser scan of ground hazards |
-| `/camera/image_raw` | `sensor_msgs/msg/Image` | `camera_pub.py` -> `hazard_scan_node.py` | Raw BGR video stream |
-| `/cmd_vel` | `geometry_msgs/msg/Twist` | Nav2 / Teleop -> `cmd_vel_bridge.py` | Commanded linear & angular velocity |
-| `/serial_in` | `std_msgs/msg/String` | `cmd_vel_bridge.py` -> `serial_bridge.py` | Serial target tick rates (`T:...`) |
-| `/serial_out` | `std_msgs/msg/String` | `serial_bridge.py` -> `odom_pub.py` | Serial feedback tick rates (`V:...`) |
-| `/odom` | `nav_msgs/msg/Odometry` | `odom_pub.py` -> SLAM, Nav2 | Odometry estimate and twist |
-| `/joint_states` | `sensor_msgs/msg/JointState` | `odom_pub.py` -> `robot_state_publisher` | Wheel joint positions for `j1`, `j2` |
-| `/map` | `nav_msgs/msg/OccupancyGrid` | `slam_toolbox` -> Nav2, RViz | Global occupancy grid map |
+| `/scan` | `sensor_msgs/msg/LaserScan` | `rplidar_composition` → SLAM, Nav2, Collision Monitor | 360° planar LiDAR scan. |
+| `/hazard/contour_scan` | `sensor_msgs/msg/LaserScan` | `contour_hazard_3.py` → Nav2 Costmaps, Collision Monitor | Virtual laser scan of ground hazards (edges/debris). |
+| `/hazard/yolo_detections` | `std_msgs/msg/String` | `yolo_hazard_node_3.py` → optional consumers | JSON bounding boxes, confidences, and COCO class IDs. |
+| `/speed_limit` | `nav2_msgs/msg/SpeedLimit` | `yolo_hazard_node_3.py` (and `contour_hazard_3.py` if wet glare enabled) → `controller_server` | Percentage velocity cap (`80%` for dynamic obstacles; `0%` restores full speed). |
+| `/camera/image_raw` | `sensor_msgs/msg/Image` | `camera_pub.py` → perception nodes | Raw 640×480 BGR image stream. |
+| `/camera/camera_info` | `sensor_msgs/msg/CameraInfo` | `camera_pub.py` → optional consumers | Camera intrinsics and distortion parameters. |
+| `/hazard/contour_debug_image` | `sensor_msgs/msg/Image` | `contour_hazard_3.py` → RViz2 | Annotated contour & trapezoid overlay (published only when subscribed). |
+| `/hazard/yolo_debug_image` | `sensor_msgs/msg/Image` | `yolo_hazard_node_3.py` → RViz2 | Annotated YOLO detections & ROI line (published only when subscribed). |
+| `/cmd_vel` | `geometry_msgs/msg/Twist` | Collision Monitor / Teleop → `robot_base_node.py` | Final linear/angular velocity command. |
+| `/odom` | `nav_msgs/msg/Odometry` | `robot_base_node.py` → SLAM, Nav2 | Wheel encoder odometry. |
+| `/joint_states` | `sensor_msgs/msg/JointState` | `robot_base_node.py` → `robot_state_publisher` | Wheel positions/velocities (`j1`, `j2`). |
+| `/map` | `nav_msgs/msg/OccupancyGrid` | `slam_toolbox` → Nav2, RViz2 | 2D occupancy grid map. |
 
 ### TF Transform Tree
-```
-map (published by SLAM Toolbox)
- └── odom (published by odom_pub.py)
-      └── base_footprint (published by odom_pub.py)
-           └── base_link (published by robot_state_publisher)
+
+```text
+map (slam_toolbox)
+ └── odom (robot_base_node.py)
+      └── base_footprint (robot_base_node.py)
+           └── base_link (robot_state_publisher)
                 ├── original_base_link
                 ├── lidar
+                │    ├── lidar_mesh
                 │    └── laser (RPLiDAR scan frame)
                 └── camera_tilt
                      └── camera_link
@@ -403,30 +429,20 @@ map (published by SLAM Toolbox)
 ## Troubleshooting
 
 1. **Permission denied on `/dev/arduino` or `/dev/lidar`**:
-   - Ensure your Linux user belongs to the `dialout` group:
-     ```bash
-     sudo usermod -aG dialout $USER
-     ```
-   - Log out and log back in, or grant temporary permissions: `sudo chmod 666 /dev/arduino /dev/lidar`.
-
-2. **RPLiDAR fails to spin or publish `/scan`**:
-   - Verify port symlink: `ls -l /dev/lidar`.
-   - Ensure the baud rate matches your hardware model (A1/A2 use `115200`, A3 uses `256000`).
-
-3. **TF Transform `[map -> odom]` or `[odom -> base_footprint]` Lookup Timeout**:
-   - `bringup.launch.py` introduces delay parameters (`slam_delay:=15.0`, `nav2_delay:=20.0`) to avoid initialization race conditions. If your system or sensors take longer to start, increase the delay arguments:
-     ```bash
-     ros2 launch har_bringup bringup.launch.py slam_delay:=25.0 nav2_delay:=30.0
-     ```
-
-4. **Camera hazard detection false positives or misses**:
-   - Check calibration settings in `har_perception/config/calibration-data.yaml`.
-   - Adjust Canny edge thresholds, blur kernel, and glare cutoff in `har_perception/config/hazard_vision_config.json`.
-   - Verify camera pitch (`camera_pitch_deg`, default: `15.0°`) and height (`camera_height`, default: `0.17 m`).
+   Check device symlinks (`ls -l /dev/arduino /dev/lidar /dev/camera`) and confirm your user is in the `dialout` and `video` groups. As a quick test: `sudo chmod 666 /dev/arduino /dev/lidar`.
+2. **`camera_pub.py` fails to load calibration**:
+   Verify the `.npz` path passed to `calibration_file` (default in code is `/home/madhan/Downloads/hz_calibration.npz`). Ensure the archive contains `camera_matrix` and `dist_coeffs`.
+3. **`ModuleNotFoundError: No module named 'onnxruntime'`**:
+   Install it with `pip install --break-system-packages "onnxruntime==1.32.0"` (or launch with `enable_yolo:=false` to skip YOLO inference).
+4. **RPLiDAR fails to start or publish `/scan`**:
+   Confirm the baud rate matches your sensor (`115200` for A1/A2, `256000` for A3) in `har_bringup/launch/robot_bringup.launch.py`.
+5. **High CPU usage on low-power SBCs**:
+   Launch with `enable_yolo:=false`, or increase `process_every_n_frames` / lower `process_rate_hz` in `yolo_hazard_node_3.py`.
+6. **Contour detection false positives or misses**:
+   Check `har_perception/config/calibration-data.yaml`, tune `har_perception/config/new_config.json`, and verify camera extrinsics (`camera_height: 0.17`, `camera_pitch_deg: 15.0`) in `contour_hazard_3.py`.
 
 ---
 
-## License
+## Maintainer & License
 
-This project is licensed under the Apache 2.0 / MIT License (refer to package declarations).
-Maintainer: Hemand Sunny (hemand.sunny@zohorobotics.com)
+- **Maintainer**: Hemand Sunny (`hemand.sunny@zohorobotics.com`)
